@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "offshape"
+version = "0.1.0"
+description = "Lightweight local AI-CAD collaborative workbench built on OpenCASCADE/build123d"
+readme = "SPEC.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "build123d>=0.14.0",
+    "ocp-tessellate>=3.7.0",
+    "starlette",
+    "uvicorn",
+    "websockets",
+    "watchfiles",
+    "pydantic>=2.0",
+    "pillow",
+    "typer",
+    "orjson",
+]
+
+[project.scripts]
+offshape = "offshape.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+offshape = [
+    "templates/*.typ",
+    "static/**/*",
+    "static/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

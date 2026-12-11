@@ -41,26 +41,56 @@
           inherit (pkgs) lib;
         };
 
+        offshapeDeps = [
+          cadPythonPackages.build123d
+          cadPythonPackages.ocp-tessellate
+          ocp-novtk
+          py-lib3mf
+          pythonPackages.starlette
+          pythonPackages.uvicorn
+          pythonPackages.websockets
+          pythonPackages.watchfiles
+          pythonPackages.pydantic
+          pythonPackages.pillow
+          pythonPackages.typer
+          pythonPackages.orjson
+        ];
+
+        offshape = pythonPackages.buildPythonApplication {
+          pname = "offshape";
+          version = "0.1.0";
+          pyproject = true;
+
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./pyproject.toml
+              ./SPEC.md
+              ./src
+            ];
+          };
+
+          build-system = [ pythonPackages.setuptools ];
+
+          dependencies = offshapeDeps;
+
+          makeWrapperArgs = [
+            "--prefix"
+            "PATH"
+            ":"
+            "${pkgs.lib.makeBinPath [ pkgs.typst ]}"
+          ];
+
+          doCheck = false;
+          pythonImportsCheck = [ "offshape" ];
+        };
+
         pythonEnv = python.withPackages (
           ps:
-          with ps;
-          [
-            cadPythonPackages.build123d
-            cadPythonPackages.ocp-tessellate
-            ocp-novtk
-            py-lib3mf
-            # Server & CLI
-            starlette
-            uvicorn
-            websockets
-            watchfiles
-            pydantic
-            pillow
-            typer
-            orjson
-            # Dev & Testing
-            pytest
-            httpx
+          offshapeDeps
+          ++ [
+            ps.pytest
+            ps.httpx
           ]
         );
       in
@@ -70,6 +100,7 @@
             occt8
             ocp-novtk
             py-lib3mf
+            offshape
             pythonEnv
             ;
           inherit (cadPythonPackages)
@@ -81,7 +112,7 @@
             ocp-tessellate
             build123d
             ;
-          default = pythonEnv;
+          default = offshape;
         };
 
         devShells.default = pkgs.mkShell {
@@ -91,6 +122,9 @@
             pkgs.git
             pkgs.nodejs
           ];
+          shellHook = ''
+            export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
+          '';
         };
       }
     );
