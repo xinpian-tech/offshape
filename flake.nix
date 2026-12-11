@@ -41,6 +41,8 @@
           inherit (pkgs) lib;
         };
 
+        web = pkgs.callPackage ./nix/web.nix { };
+
         offshapeDeps = [
           cadPythonPackages.build123d
           cadPythonPackages.ocp-tessellate
@@ -69,6 +71,11 @@
               ./src
             ];
           };
+
+          preBuild = ''
+            mkdir -p src/offshape/static
+            cp -r ${web}/. src/offshape/static/
+          '';
 
           build-system = [ pythonPackages.setuptools ];
 
@@ -100,6 +107,7 @@
             occt8
             ocp-novtk
             py-lib3mf
+            web
             offshape
             pythonEnv
             ;
@@ -121,9 +129,11 @@
             pkgs.typst
             pkgs.git
             pkgs.nodejs
+            pkgs.esbuild
           ];
           shellHook = ''
             export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
+            export ESBUILD_BINARY_PATH="${pkgs.esbuild}/bin/esbuild"
           '';
         };
       }

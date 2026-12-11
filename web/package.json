@@ -1,0 +1,20 @@
+{
+  "name": "offshape-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Offshape static Web 3D CAD & 2D engineering drawing review/annotation workbench",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "konva": "10.14.0",
+    "three": "0.187.0",
+    "three-cad-viewer": "5.2.2"
+  },
+  "devDependencies": {
+    "@types/three": "0.187.0",
+    "typescript": "5.8.3"
+  }
+}

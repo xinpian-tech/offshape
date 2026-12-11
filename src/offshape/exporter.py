@@ -203,9 +203,12 @@ def build_offline_viewer_html(
     }
 
     if static_dir is None:
-        candidate = Path(__file__).resolve().parent / "static"
-        if candidate.is_dir():
-            static_dir = candidate
+        pkg_static = Path(__file__).resolve().parent / "static"
+        dev_dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+        if (pkg_static / "index.html").is_file():
+            static_dir = pkg_static
+        elif (dev_dist / "index.html").is_file():
+            static_dir = dev_dist
 
     if static_dir is not None:
         inlined = _inline_static_bundle(static_dir, offline_payload)

@@ -699,8 +699,14 @@ def run_serve(
                 message="Bootstrap mode (no model.py yet) — describe your part in Global Prompt",
             )
 
-        static_candidate = Path(__file__).resolve().parent / "static"
-        static_dir = static_candidate if static_candidate.is_dir() else None
+        pkg_static = Path(__file__).resolve().parent / "static"
+        dev_dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+        if (pkg_static / "index.html").is_file():
+            static_dir = pkg_static
+        elif (dev_dist / "index.html").is_file():
+            static_dir = dev_dist
+        else:
+            static_dir = None
 
         state = BridgeState(
             workspace=ws,
