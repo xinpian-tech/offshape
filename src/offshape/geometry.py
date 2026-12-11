@@ -32,6 +32,7 @@ from OCP.GeomAbs import (
     GeomAbs_Torus,
 )
 from OCP.GProp import GProp_GProps
+from OCP.gp import gp_Ax1
 from OCP.TopAbs import TopAbs_REVERSED
 from OCP.TopoDS import TopoDS_Edge, TopoDS_Face, TopoDS_Shape
 from ocp_tessellate.convert import get_edges, get_faces
@@ -67,8 +68,14 @@ def _round_vec(xyz: tuple[float, float, float], ndigits: int = 4) -> list[float]
     return [round(float(v), ndigits) for v in xyz]
 
 
-def _bbox_dict(shape: bd.Shape) -> dict[str, list[float]]:
-    bb = shape.bounding_box()
+def _axis_fields(axis: gp_Ax1) -> dict[str, list[float]]:
+    return {
+        "axis": _round_vec(axis.Direction().Coord(), 6),
+        "axis_origin_mm": _round_vec(axis.Location().Coord()),
+    }
+
+
+def _bbox_dict(bb: bd.BoundBox) -> dict[str, list[float]]:
     return {
         "min": _round_vec((bb.min.X, bb.min.Y, bb.min.Z)),
         "max": _round_vec((bb.max.X, bb.max.Y, bb.max.Z)),
@@ -109,11 +116,6 @@ def _edge_length_and_center(edge: TopoDS_Edge) -> tuple[float, tuple[float, floa
     return length, (float(com.X()), float(com.Y()), float(com.Z()))
 
 
-def _ordered_ocp_edges(shape: TopoDS_Shape) -> list[TopoDS_Edge]:
-    """Return non-degenerated edges in the exact IndexedMap order used by ocp-tessellate."""
-    return [edge for edge in get_edges(shape) if not BRep_Tool.Degenerated_s(edge)]
-
-
 def _inspect_face(part_name: str, idx: int, face: TopoDS_Face) -> dict[str, Any]:
     surf = BRepAdaptor_Surface(face, True)
     stype = surf.GetType()
@@ -139,39 +141,27 @@ def _inspect_face(part_name: str, idx: int, face: TopoDS_Face) -> dict[str, Any]
     elif stype == GeomAbs_Cylinder:
         cyl = surf.Cylinder()
         radius = float(cyl.Radius())
-        ax = cyl.Axis()
-        loc = ax.Location()
-        d = ax.Direction()
+        info.update(_axis_fields(cyl.Axis()))
         info["radius_mm"] = round(radius, 4)
         info["diameter_mm"] = round(radius * 2.0, 4)
-        info["axis"] = _round_vec((d.X(), d.Y(), d.Z()), 6)
-        info["axis_origin_mm"] = _round_vec((loc.X(), loc.Y(), loc.Z()))
         info["is_hole"] = is_reversed
     elif stype == GeomAbs_Cone:
         cone = surf.Cone()
-        ax = cone.Axis()
-        loc = ax.Location()
-        d = ax.Direction()
+        info.update(_axis_fields(cone.Axis()))
         info["ref_radius_mm"] = round(float(cone.RefRadius()), 4)
         info["semi_angle_deg"] = round(math.degrees(float(cone.SemiAngle())), 4)
-        info["axis"] = _round_vec((d.X(), d.Y(), d.Z()), 6)
-        info["axis_origin_mm"] = _round_vec((loc.X(), loc.Y(), loc.Z()))
     elif stype == GeomAbs_Sphere:
         sph = surf.Sphere()
         radius = float(sph.Radius())
         loc = sph.Location()
         info["radius_mm"] = round(radius, 4)
         info["diameter_mm"] = round(radius * 2.0, 4)
-        info["sphere_center_mm"] = _round_vec((loc.X(), loc.Y(), loc.Z()))
+        info["sphere_center_mm"] = _round_vec(loc.Coord())
     elif stype == GeomAbs_Torus:
         tor = surf.Torus()
-        ax = tor.Axis()
-        d = ax.Direction()
-        loc = ax.Location()
+        info.update(_axis_fields(tor.Axis()))
         info["major_radius_mm"] = round(float(tor.MajorRadius()), 4)
         info["minor_radius_mm"] = round(float(tor.MinorRadius()), 4)
-        info["axis"] = _round_vec((d.X(), d.Y(), d.Z()), 6)
-        info["axis_origin_mm"] = _round_vec((loc.X(), loc.Y(), loc.Z()))
 
     return info
 
@@ -193,14 +183,14 @@ def _inspect_edge(part_name: str, idx: int, edge: TopoDS_Edge) -> dict[str, Any]
         "index": idx,
         "curve_type": ctype_name,
         "length_mm": round(length, 4),
-        "start_mm": _round_vec((p0.X(), p0.Y(), p0.Z())),
-        "end_mm": _round_vec((p1.X(), p1.Y(), p1.Z())),
+        "start_mm": _round_vec(p0.Coord()),
+        "end_mm": _round_vec(p1.Coord()),
         "midpoint_mm": _round_vec(midpoint),
     }
 
     if ctype == GeomAbs_Line:
         d = curve.Line().Direction()
-        info["direction"] = _round_vec((d.X(), d.Y(), d.Z()), 6)
+        info["direction"] = _round_vec(d.Coord(), 6)
     elif ctype == GeomAbs_Circle:
         circ = curve.Circle()
         r = float(circ.Radius())
@@ -208,8 +198,8 @@ def _inspect_edge(part_name: str, idx: int, edge: TopoDS_Edge) -> dict[str, Any]
         n = circ.Axis().Direction()
         info["radius_mm"] = round(r, 4)
         info["diameter_mm"] = round(r * 2.0, 4)
-        info["center_mm"] = _round_vec((loc.X(), loc.Y(), loc.Z()))
-        info["normal"] = _round_vec((n.X(), n.Y(), n.Z()), 6)
+        info["center_mm"] = _round_vec(loc.Coord())
+        info["normal"] = _round_vec(n.Coord(), 6)
         info["is_closed"] = bool(curve.IsClosed())
     elif ctype == GeomAbs_Ellipse:
         el = curve.Ellipse()
@@ -217,8 +207,8 @@ def _inspect_edge(part_name: str, idx: int, edge: TopoDS_Edge) -> dict[str, Any]
         n = el.Axis().Direction()
         info["major_radius_mm"] = round(float(el.MajorRadius()), 4)
         info["minor_radius_mm"] = round(float(el.MinorRadius()), 4)
-        info["center_mm"] = _round_vec((loc.X(), loc.Y(), loc.Z()))
-        info["normal"] = _round_vec((n.X(), n.Y(), n.Z()), 6)
+        info["center_mm"] = _round_vec(loc.Coord())
+        info["normal"] = _round_vec(n.Coord(), 6)
 
     return info
 
@@ -253,7 +243,9 @@ def analyze_assembly(
         bboxes[name] = bb
 
         faces = list(get_faces(shape.wrapped))
-        edges = _ordered_ocp_edges(shape.wrapped)
+        # The mesh reserves slots for degenerate edges (e.g. sphere poles).
+        edges = [(i, edge) for i, edge in enumerate(get_edges(shape.wrapped))
+                 if not BRep_Tool.Degenerated_s(edge)]
 
         errors: list[str] = []
         if not is_valid:
@@ -272,7 +264,7 @@ def analyze_assembly(
                 "valid": part_ok,
                 "volume_mm3": round(volume, 4),
                 "area_mm2": round(area, 4),
-                "bbox_mm": _bbox_dict(shape),
+                "bbox_mm": _bbox_dict(bb),
                 "face_count": len(faces),
                 "edge_count": len(edges),
                 "errors": errors,
@@ -283,8 +275,10 @@ def analyze_assembly(
             finfo = _inspect_face(name, idx, face)
             topology[finfo["id"]] = finfo
 
-        for idx, edge in enumerate(edges):
+        for idx, (mesh_index, edge) in enumerate(edges):
             einfo = _inspect_edge(name, idx, edge)
+            if mesh_index != idx:
+                einfo["mesh_index"] = mesh_index
             topology[einfo["id"]] = einfo
 
     # Pairwise AABB-filtered exact B-Rep intersection collision detection
@@ -304,7 +298,6 @@ def analyze_assembly(
                 continue
 
             common_op = BRepAlgoAPI_Common(shape_a.wrapped, shape_b.wrapped)
-            common_op.Build()
             if not common_op.IsDone():
                 continue
             inter_shape = common_op.Shape()
@@ -317,13 +310,13 @@ def analyze_assembly(
                         "part_a": name_a,
                         "part_b": name_b,
                         "volume_mm3": round(inter_vol, 4),
-                        "bbox_mm": _bbox_dict(inter_bd),
+                        "bbox_mm": _bbox_dict(inter_bd.bounding_box()),
                     }
                 )
 
     has_collisions = len(collisions) > 0
     overall_bbox = (
-        _bbox_dict(bd.Compound(children=[s for _, s, _ in all_items]))
+        _bbox_dict(bd.Compound([s for _, s, _ in all_items]).bounding_box())
         if all_items
         else {"min": [0, 0, 0], "max": [0, 0, 0], "size": [0, 0, 0]}
     )

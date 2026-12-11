@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import build123d as bd
+import numpy as np
 from ocp_tessellate.convert import tessellate_group, to_ocpgroup
-from ocp_tessellate.utils import numpy_to_json
 
 # Curated CAD palette for distinguishing parts clearly in 3D view
 PART_PALETTE = [
@@ -23,6 +22,17 @@ PART_PALETTE = [
 
 KEEPOUT_COLOR = "#94a3b8"
 KEEPOUT_ALPHA = 0.28
+
+
+def _as_json_values(value: Any) -> Any:
+    """Keep full precision when lifting mesh buffers to Python numbers."""
+    if isinstance(value, (np.ndarray, np.generic)):
+        return value.tolist()
+    if isinstance(value, dict):
+        return {k: _as_json_values(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_as_json_values(v) for v in value]
+    return value
 
 
 def tessellate_assembly(
@@ -45,46 +55,17 @@ def tessellate_assembly(
       }
     """
     keepouts = keepouts or {}
-    cad_objs: list[bd.Shape] = []
-    names: list[str] = []
-    colors: list[str] = []
-    alphas: list[float] = []
-    meta_parts: list[dict[str, Any]] = []
-
-    for idx, (name, shape) in enumerate(parts.items()):
-        color = PART_PALETTE[idx % len(PART_PALETTE)]
-        cad_objs.append(shape)
-        names.append(name)
-        colors.append(color)
-        alphas.append(1.0)
-        meta_parts.append(
-            {
-                "name": name,
-                "is_keepout": False,
-                "color": color,
-                "alpha": 1.0,
-            }
-        )
-
-    for name, shape in keepouts.items():
-        cad_objs.append(shape)
-        names.append(name)
-        colors.append(KEEPOUT_COLOR)
-        alphas.append(KEEPOUT_ALPHA)
-        meta_parts.append(
-            {
-                "name": name,
-                "is_keepout": True,
-                "color": KEEPOUT_COLOR,
-                "alpha": KEEPOUT_ALPHA,
-            }
-        )
+    names = [*parts, *keepouts]
+    colors = [PART_PALETTE[i % len(PART_PALETTE)] for i in range(len(parts))]
+    colors.extend([KEEPOUT_COLOR] * len(keepouts))
+    alphas = [1.0] * len(parts) + [KEEPOUT_ALPHA] * len(keepouts)
+    meta_parts = [
+        {"name": name, "is_keepout": i >= len(parts), "color": colors[i], "alpha": alphas[i]}
+        for i, name in enumerate(names)
+    ]
 
     ocp_group, instances = to_ocpgroup(
-        *cad_objs,
-        names=names,
-        colors=colors,
-        alphas=alphas,
+        *parts.values(), *keepouts.values(), names=names, colors=colors, alphas=alphas,
     )
     tess_instances, shapes, _mapping = tessellate_group(
         ocp_group,
@@ -96,13 +77,11 @@ def tessellate_assembly(
         },
     )
 
-    # Convert numpy arrays to plain JSON-safe lists via ocp-tessellate helper
-    payload = {
+    return {
         "version": 3,
-        "shapes": shapes,
-        "instances": tess_instances,
+        "shapes": _as_json_values(shapes),
+        "instances": _as_json_values(tess_instances),
         "meta": {
             "parts": meta_parts,
         },
     }
-    return json.loads(numpy_to_json(payload))

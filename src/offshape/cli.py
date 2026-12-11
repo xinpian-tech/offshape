@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 import typer
 
@@ -14,6 +14,11 @@ from .queue_wait import wait_for_commit
 from .workspace import Workspace
 
 ALL_FORMATS = ("step", "stl", "3mf", "dxf", "pdf", "html")
+
+WorkspaceOption = Annotated[
+    Path | None,
+    typer.Option("--workspace", "-w", help="Workspace directory containing .offshape/ (defaults to CWD)."),
+]
 
 app = typer.Typer(
     name="offshape",
@@ -54,12 +59,7 @@ def cmd_build(
         None,
         help="Path to model.py (defaults to session model_path or ./model.py).",
     ),
-    workspace_dir: Optional[Path] = typer.Option(
-        None,
-        "--workspace",
-        "-w",
-        help="Workspace directory containing .offshape/ (defaults to CWD).",
-    ),
+    workspace_dir: WorkspaceOption = None,
     json_output: bool = typer.Option(
         False,
         "--json",
@@ -132,12 +132,7 @@ def cmd_export(
         "--paper",
         help="Paper size for PDF engineering drawing (a4 or a3).",
     ),
-    workspace_dir: Optional[Path] = typer.Option(
-        None,
-        "--workspace",
-        "-w",
-        help="Workspace directory containing .offshape/ (defaults to CWD).",
-    ),
+    workspace_dir: WorkspaceOption = None,
 ) -> None:
     """Export CAD assembly to STEP, STL, 3MF, DXF, Typst PDF drawing, and offline single-file HTML."""
     from .exporter import export_model
@@ -159,12 +154,7 @@ def cmd_export(
 
 @app.command("onboard")
 def cmd_onboard(
-    workspace_dir: Optional[Path] = typer.Option(
-        None,
-        "--workspace",
-        "-w",
-        help="Workspace directory containing .offshape/ (defaults to CWD).",
-    ),
+    workspace_dir: WorkspaceOption = None,
 ) -> None:
     """Print current session state and standard Agent workflow SOP (offline, zero network)."""
     ws = Workspace.from_path(workspace_dir)
@@ -216,12 +206,7 @@ def cmd_wait(
         "--timeout",
         help="Optional timeout in seconds (exits with code 124 on timeout).",
     ),
-    workspace_dir: Optional[Path] = typer.Option(
-        None,
-        "--workspace",
-        "-w",
-        help="Workspace directory containing .offshape/ (defaults to CWD).",
-    ),
+    workspace_dir: WorkspaceOption = None,
 ) -> None:
     """Zero-polling blocking wait for the next user commit in `.offshape/commits/`."""
     ws = Workspace.from_path(workspace_dir)
@@ -249,12 +234,7 @@ def cmd_progress(
         "-s",
         help="Status state: working, idle, or error.",
     ),
-    workspace_dir: Optional[Path] = typer.Option(
-        None,
-        "--workspace",
-        "-w",
-        help="Workspace directory containing .offshape/ (defaults to CWD).",
-    ),
+    workspace_dir: WorkspaceOption = None,
 ) -> None:
     """Atomically update `.offshape/status.json` for real-time Web UI progress display."""
     if state not in ("working", "idle", "error"):
@@ -283,12 +263,7 @@ def cmd_serve(
         "--github-pages-url",
         help="Base GitHub Pages static viewer URL printed at startup.",
     ),
-    workspace_dir: Optional[Path] = typer.Option(
-        None,
-        "--workspace",
-        "-w",
-        help="Workspace directory containing .offshape/ (defaults to CWD).",
-    ),
+    workspace_dir: WorkspaceOption = None,
 ) -> None:
     """Start the lightweight Offshape local bridge server (HTTP static + WebSocket /ws/ui)."""
     from .server import run_serve

@@ -6,11 +6,11 @@ import json
 import os
 import socket
 import subprocess
-import sys
 import time
 from pathlib import Path
 
 import httpx
+import pytest
 
 from offshape.workspace import Workspace
 
@@ -24,32 +24,25 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_m4_nix_web_and_full_package_build() -> None:
-    """Verify `nix build .#web` and `nix build` succeed with embedded static assets."""
-    web_proc = subprocess.run(
-        ["nix", "build", ".#web", "--no-link", "--print-out-paths"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
+def _nix_build(target: str) -> Path:
+    output = subprocess.check_output(
+        ["nix", "build", target, "--no-link", "--print-out-paths"], cwd=REPO_ROOT, text=True,
     )
-    assert web_proc.returncode == 0, f"nix build .#web failed:\n{web_proc.stderr}"
-    web_out = Path(web_proc.stdout.strip().splitlines()[-1])
+    return Path(output.strip().splitlines()[-1])
+
+
+@pytest.fixture(scope="module")
+def pkg_out() -> Path:
+    return _nix_build(".#default")
+
+
+def test_m4_nix_web_and_full_package_build(pkg_out: Path) -> None:
+    """Verify both Nix outputs and the packaged static assets."""
+    web_out = _nix_build(".#web")
     assert (web_out / "index.html").is_file()
     assert (web_out / "assets" / "app.js").is_file()
     assert (web_out / "assets" / "app.css").is_file()
 
-    pkg_proc = subprocess.run(
-        ["nix", "build", ".#default", "--no-link", "--print-out-paths"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert pkg_proc.returncode == 0, f"nix build failed:\n{pkg_proc.stderr}"
-    pkg_out = Path(pkg_proc.stdout.strip().splitlines()[-1])
     offshape_bin = pkg_out / "bin" / "offshape"
     assert offshape_bin.is_file()
 
@@ -58,17 +51,9 @@ def test_m4_nix_web_and_full_package_build() -> None:
     assert static_matches, f"Built static index.html missing from package {pkg_out}"
 
 
-def test_m4_bracket_build_export_and_serve_static(tmp_path: Path) -> None:
+def test_m4_bracket_build_export_and_serve_static(tmp_path: Path, pkg_out: Path) -> None:
     """Run packaged `offshape` binary on examples/bracket.py for build, full export, and live static serve."""
-    pkg_proc = subprocess.run(
-        ["nix", "build", ".#default", "--no-link", "--print-out-paths"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    )
-    offshape_bin = Path(pkg_proc.stdout.strip().splitlines()[-1]) / "bin" / "offshape"
+    offshape_bin = pkg_out / "bin" / "offshape"
     # Strip dev PYTHONPATH so the packaged Nix binary imports its own site-packages & embedded static/
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
 

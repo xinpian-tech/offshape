@@ -97,6 +97,7 @@
           offshapeDeps
           ++ [
             ps.pytest
+            ps.coverage
             ps.httpx
           ]
         );

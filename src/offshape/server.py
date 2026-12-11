@@ -31,6 +31,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from watchfiles import awatch
 
+from .offline import find_static_dir, inline_static_bundle
 from .workspace import Workspace, atomic_write_bytes, atomic_write_json, utc_now_iso
 
 DEFAULT_ALLOWED_ORIGIN_PATTERNS = (
@@ -108,24 +109,13 @@ def _load_scene_bundle(ws: Workspace, rev: int | None = None) -> dict[str, Any]:
         else:
             rev = 0
 
-    if rev <= 0:
-        return {
-            "type": "scene",
-            "rev": 0,
-            "revs": revs,
-            "scene": None,
-            "topology": {},
-            "views_svg": "",
-            "report": None,
-        }
-
     rdir = ws.rev_dir(rev)
     scene_path = rdir / "scene.json"
     topo_path = rdir / "topology.json"
     svg_path = rdir / "views.svg"
     report_path = rdir / "report.json"
 
-    if not scene_path.is_file() or not report_path.is_file():
+    if rev <= 0 or not scene_path.is_file() or not report_path.is_file():
         return {
             "type": "scene",
             "rev": 0,
@@ -232,14 +222,9 @@ class _LNACORSMiddleware(BaseHTTPMiddleware):
         origin = request.headers.get("origin")
         origin_ok = is_origin_allowed(origin, self.allow_origins)
 
-        if request.method == "OPTIONS":
-            if not origin_ok:
-                return PlainTextResponse("Forbidden origin", status_code=403)
-            resp = Response(status_code=204)
-        else:
-            if origin and not origin_ok:
-                return PlainTextResponse("Forbidden origin", status_code=403)
-            resp = await call_next(request)
+        if not origin_ok:
+            return PlainTextResponse("Forbidden origin", status_code=403)
+        resp = Response(status_code=204) if request.method == "OPTIONS" else await call_next(request)
 
         resp.headers["Access-Control-Allow-Private-Network"] = "true"
         if origin and origin_ok:
@@ -294,14 +279,11 @@ class BridgeState:
         if not self.clients:
             return
         text = json.dumps(message, ensure_ascii=False)
-        dead: list[WebSocket] = []
         for ws in list(self.clients):
             try:
                 await ws.send_text(text)
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.clients.discard(ws)
+                self.clients.discard(ws)
 
     async def run_build_subprocess(self) -> int:
         """Invoke `offshape build` in a fresh subprocess so OCCT never resides in the server."""
@@ -341,39 +323,10 @@ def _build_offline_html_from_rev(state: BridgeState, rev: int | None) -> str:
         "views_svg": bundle["views_svg"],
         "report": bundle["report"],
     }
-    if state.static_dir and (state.static_dir / "index.html").is_file():
-        # Reuse pure-Python static inliner from exporter without importing build123d
-        import re
-
-        html = (state.static_dir / "index.html").read_text(encoding="utf-8")
-
-        def _rep_css(m: re.Match[str]) -> str:
-            p = state.static_dir / m.group(1).lstrip("./")  # type: ignore[operator]
-            if p.is_file():
-                css = p.read_text(encoding="utf-8").replace("</style>", "<\\/style>")
-                return f"<style>\n{css}\n</style>"
-            return m.group(0)
-
-        def _rep_js(m: re.Match[str]) -> str:
-            p = state.static_dir / m.group(1).lstrip("./")  # type: ignore[operator]
-            if p.is_file():
-                js = p.read_text(encoding="utf-8").replace("</script>", "<\\/script>")
-                return f'<script type="module">\n{js}\n</script>'
-            return m.group(0)
-
-        html = re.sub(
-            r'<link[^>]+rel=["\']stylesheet["\'][^>]+href=["\']([^"\']+)["\'][^>]*/?>',
-            _rep_css,
-            html,
-        )
-        html = re.sub(
-            r'<script[^>]+src=["\']([^"\']+)["\'][^>]*></script>',
-            _rep_js,
-            html,
-        )
-        safe_json = json.dumps(offline_payload, ensure_ascii=False).replace("</", "<\\/")
-        boot = f"<script>window.__OFFSHAPE_OFFLINE_DATA__ = {safe_json};</script>\n"
-        return html.replace("</head>", boot + "</head>", 1) if "</head>" in html else boot + html
+    if state.static_dir:
+        html = inline_static_bundle(state.static_dir, offline_payload)
+        if html is not None:
+            return html
 
     safe_json = json.dumps(offline_payload, ensure_ascii=False).replace("</", "<\\/")
     return (
@@ -431,8 +384,7 @@ def create_app(state: BridgeState) -> Starlette:
         # If token wasn't passed in query string, require first-frame auth handshake
         if not authed:
             try:
-                raw_first = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
-                first_msg = json.loads(raw_first)
+                first_msg = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
             except Exception:
                 await websocket.close(code=4401, reason="Missing auth handshake")
                 return
@@ -452,20 +404,15 @@ def create_app(state: BridgeState) -> Starlette:
                 "message": "Ready",
                 "updated_at": utc_now_iso(),
             }
-            await websocket.send_text(
-                json.dumps(
-                    {
-                        "type": "hello",
-                        "session": safe_session,
-                        "revs": latest_bundle["revs"],
-                        "latest_rev": latest_bundle["rev"],
-                        "latest_commit_seq": state.workspace.latest_commit_seq(),
-                        "status": status,
-                    },
-                    ensure_ascii=False,
-                )
-            )
-            await websocket.send_text(json.dumps(latest_bundle, ensure_ascii=False))
+            await websocket.send_json({
+                "type": "hello",
+                "session": safe_session,
+                "revs": latest_bundle["revs"],
+                "latest_rev": latest_bundle["rev"],
+                "latest_commit_seq": state.workspace.latest_commit_seq(),
+                "status": status,
+            })
+            await websocket.send_json(latest_bundle)
 
             while True:
                 raw_text = await websocket.receive_text()
@@ -473,39 +420,28 @@ def create_app(state: BridgeState) -> Starlette:
                 try:
                     msg = json.loads(raw_text)
                 except json.JSONDecodeError:
-                    await websocket.send_text(
-                        json.dumps({"type": "error", "message": "Invalid JSON message"})
-                    )
+                    await websocket.send_json({"type": "error", "message": "Invalid JSON message"})
                     continue
 
                 mtype = msg.get("type")
                 if mtype == "ping":
-                    await websocket.send_text(json.dumps({"type": "pong"}))
+                    await websocket.send_json({"type": "pong"})
                 elif mtype == "load_rev":
                     req_rev = msg.get("rev")
                     rev_int = int(req_rev) if isinstance(req_rev, int) else None
                     bundle = _load_scene_bundle(state.workspace, rev=rev_int)
-                    await websocket.send_text(json.dumps(bundle, ensure_ascii=False))
+                    await websocket.send_json(bundle)
                 elif mtype == "commit":
                     try:
                         ack = await asyncio.to_thread(_persist_commit, state.workspace, msg)
-                        await websocket.send_text(
-                            json.dumps({"type": "commit_ack", **ack}, ensure_ascii=False)
-                        )
+                        await websocket.send_json({"type": "commit_ack", **ack})
                         status_now = state.workspace.read_status()
                         if status_now:
                             await state.broadcast({"type": "status", "status": status_now})
                     except Exception as exc:
-                        await websocket.send_text(
-                            json.dumps(
-                                {"type": "error", "message": f"Commit failed: {exc}"},
-                                ensure_ascii=False,
-                            )
-                        )
+                        await websocket.send_json({"type": "error", "message": f"Commit failed: {exc}"})
                 else:
-                    await websocket.send_text(
-                        json.dumps({"type": "error", "message": f"Unknown message type: {mtype}"})
-                    )
+                    await websocket.send_json({"type": "error", "message": f"Unknown message type: {mtype}"})
         except WebSocketDisconnect:
             pass
         finally:
@@ -528,8 +464,8 @@ def create_app(state: BridgeState) -> Starlette:
                     if raw_latest != state._last_scene_sig:
                         state._last_scene_sig = raw_latest
                         state.touch()
-                        bundle = _load_scene_bundle(ws)
-                        await state.broadcast(bundle)
+                        if state.clients:
+                            await state.broadcast(_load_scene_bundle(ws))
                 except Exception:
                     pass
 
@@ -544,14 +480,13 @@ def create_app(state: BridgeState) -> Starlette:
                 except Exception:
                     pass
 
-    async def _watch_model_file() -> None:
-        if not state.watch_model or state.model_path is None:
-            return
-        target = state.model_path.resolve()
+    async def _watch_model_file(model: Path) -> None:
+        target = model.resolve()
         parent = target.parent
         parent.mkdir(parents=True, exist_ok=True)
         async for changes in awatch(
             parent,
+            recursive=False,
             debounce=200,
             step=50,
             rust_timeout=250,
@@ -561,10 +496,7 @@ def create_app(state: BridgeState) -> Starlette:
             if touched and target.is_file():
                 await state.run_build_subprocess()
 
-    async def _watch_parent_watchdog() -> None:
-        if state.watch_parent is None:
-            return
-        pid = state.watch_parent
+    async def _watch_parent_watchdog(pid: int) -> None:
         while not stop_event.is_set():
             if not _is_pid_alive(pid):
                 if state.uvicorn_server is not None:
@@ -573,11 +505,9 @@ def create_app(state: BridgeState) -> Starlette:
                 return
             await asyncio.sleep(0.4)
 
-    async def _idle_timeout_watchdog() -> None:
-        if state.idle_timeout_seconds is None:
-            return
+    async def _idle_timeout_watchdog(timeout: float) -> None:
         while not stop_event.is_set():
-            if (time.monotonic() - state.last_activity) >= state.idle_timeout_seconds:
+            if (time.monotonic() - state.last_activity) >= timeout:
                 if state.uvicorn_server is not None:
                     state.uvicorn_server.should_exit = True
                 stop_event.set()
@@ -592,11 +522,11 @@ def create_app(state: BridgeState) -> Starlette:
             state._last_status_sig = state.workspace.status_file.read_text(encoding="utf-8")
         bg_tasks.append(asyncio.create_task(_watch_offshape_dir()))
         if state.watch_model and state.model_path is not None:
-            bg_tasks.append(asyncio.create_task(_watch_model_file()))
+            bg_tasks.append(asyncio.create_task(_watch_model_file(state.model_path)))
         if state.watch_parent is not None:
-            bg_tasks.append(asyncio.create_task(_watch_parent_watchdog()))
+            bg_tasks.append(asyncio.create_task(_watch_parent_watchdog(state.watch_parent)))
         if state.idle_timeout_seconds is not None:
-            bg_tasks.append(asyncio.create_task(_idle_timeout_watchdog()))
+            bg_tasks.append(asyncio.create_task(_idle_timeout_watchdog(state.idle_timeout_seconds)))
         try:
             yield
         finally:
@@ -699,21 +629,12 @@ def run_serve(
                 message="Bootstrap mode (no model.py yet) — describe your part in Global Prompt",
             )
 
-        pkg_static = Path(__file__).resolve().parent / "static"
-        dev_dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
-        if (pkg_static / "index.html").is_file():
-            static_dir = pkg_static
-        elif (dev_dist / "index.html").is_file():
-            static_dir = dev_dist
-        else:
-            static_dir = None
-
         state = BridgeState(
             workspace=ws,
             token=token,
             model_path=resolved_model,
             allow_origins=list(allow_origins or []),
-            static_dir=static_dir,
+            static_dir=find_static_dir(),
             watch_model=watch_model,
             watch_parent=watch_parent,
             idle_timeout_minutes=idle_timeout_minutes,

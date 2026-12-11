@@ -37,7 +37,8 @@ function toUint32(v: any): Uint32Array {
 function decodeSceneToShapes(payload: ScenePayload): Shapes {
   // Deep-clone shapes tree so resolveInstances never mutates stored revision data
   const shapesCopy = JSON.parse(JSON.stringify(payload.shapes));
-  if (isInstancedFormat({ shapes: shapesCopy, instances: payload.instances })) {
+  if (isInstancedFormat(payload) &&
+      (!payload.instances.length || payload.instances[0].vertices?.codec === "b64")) {
     return decodeInstancedFormat({ shapes: shapesCopy, instances: payload.instances });
   }
   const typedInstances: Shape[] = (payload.instances || []).map((inst: any) => ({
@@ -92,10 +93,10 @@ function parsePick(
   ];
 
   return {
-    entityId,
+    entityId: entry?.id ?? entityId,
     partName,
     kind,
-    index,
+    index: entry?.index ?? index,
     pickXyz,
     entry,
   };
@@ -107,7 +108,6 @@ export class CadViewport3D {
   private overlaySvg: SVGSVGElement;
   private topology: Record<string, TopologyEntry> = {};
   private annotations: AnnotationItem[] = [];
-  private rafId: number | null = null;
   private resizeObs: ResizeObserver | null = null;
   private hasScene = false;
   private activeCamera: THREE.Camera | null = null;
@@ -180,8 +180,6 @@ export class CadViewport3D {
 
     this.resizeObs = new ResizeObserver(() => this.handleResize());
     this.resizeObs.observe(this.hostEl);
-
-    this.startOverlayLoop();
   }
 
   private handleResize(): void {
@@ -203,11 +201,16 @@ export class CadViewport3D {
     topology: Record<string, TopologyEntry>,
     preserveCamera = false
   ): void {
-    this.topology = topology || {};
+    this.topology = {};
+    for (const [id, entry] of Object.entries(topology || {})) {
+      const meshId = entry.mesh_index === undefined ? id : `${entry.part}:Edge_${entry.mesh_index}`;
+      this.topology[meshId] = entry;
+    }
     if (!this.viewer) return;
 
     if (!payload || !payload.shapes) {
       this.hasScene = false;
+      this.overlaySvg.replaceChildren();
       this.emptyBanner.style.display = "flex";
       try {
         this.viewer.clear();
@@ -261,11 +264,19 @@ export class CadViewport3D {
     if (prevCam) {
       this.restoreCameraSnapshot(prevCam);
     }
+    this.viewer.onAfterRender?.();
   }
 
   setAnnotations(items: AnnotationItem[]): void {
     this.annotations = items;
-    this.drawOverlay();
+    if (!this.viewer) return;
+    if (items.some((item) => item.type === "pin" || item.type === "dimension")) {
+      this.viewer.onAfterRender = () => this.drawOverlay();
+      this.drawOverlay();
+    } else {
+      this.viewer.onAfterRender = null;
+      this.overlaySvg.replaceChildren();
+    }
   }
 
   getCameraSnapshot(): CameraSnapshot | null {
@@ -314,14 +325,6 @@ export class CadViewport3D {
     const x = canvasRect.left - hostRect.left + ((v.x + 1) / 2) * canvasRect.width;
     const y = canvasRect.top - hostRect.top + ((1 - v.y) / 2) * canvasRect.height;
     return { x, y, visible };
-  }
-
-  private startOverlayLoop(): void {
-    const tick = () => {
-      this.drawOverlay();
-      this.rafId = window.requestAnimationFrame(tick);
-    };
-    this.rafId = window.requestAnimationFrame(tick);
   }
 
   private drawOverlay(): void {
@@ -408,100 +411,39 @@ export class CadViewport3D {
   /** Capture 3D viewport composited with #1..#N annotation badges & dimension arrows. */
   async captureOverviewPng(): Promise<string | null> {
     const baseDataUrl = await this.captureRawPng();
-    if (!baseDataUrl) return null;
+    if (!baseDataUrl || !this.annotations.some((item) => item.type !== "sketch")) return baseDataUrl;
 
-    const canvas = this.getCanvasElement();
-    const hostRect = this.hostEl.getBoundingClientRect();
-    const canvasRect = canvas?.getBoundingClientRect() ?? hostRect;
-    const offsetX = canvasRect.left - hostRect.left;
-    const offsetY = canvasRect.top - hostRect.top;
+    const canvas = this.getCanvasElement()?.getBoundingClientRect();
+    if (!canvas?.width || !canvas.height) return baseDataUrl;
+    this.drawOverlay();
+    const host = this.hostEl.getBoundingClientRect();
+    const svg = this.overlaySvg.cloneNode(true) as SVGSVGElement;
+    svg.setAttribute("width", String(host.width));
+    svg.setAttribute("height", String(host.height));
 
-    return new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        const out = document.createElement("canvas");
-        out.width = img.width || 1024;
-        out.height = img.height || 768;
-        const ctx = out.getContext("2d");
-        if (!ctx) {
-          resolve(baseDataUrl);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, out.width, out.height);
-
-        const sx = canvasRect.width > 0 ? out.width / canvasRect.width : 1;
-        const sy = canvasRect.height > 0 ? out.height / canvasRect.height : 1;
-
-        for (const item of this.annotations) {
-          if (item.type === "pin") {
-            const p = this.projectToOverlay(item.pick_xyz_mm);
-            if (!p || !p.visible) continue;
-            const x = (p.x - offsetX) * sx;
-            const y = (p.y - offsetY) * sy;
-            ctx.beginPath();
-            ctx.arc(x, y, 6, 0, Math.PI * 2);
-            ctx.fillStyle = "#ef4444";
-            ctx.fill();
-            ctx.lineWidth = 2;
-            ctx.strokeStyle = "#ffffff";
-            ctx.stroke();
-
-            ctx.beginPath();
-            ctx.moveTo(x, y);
-            ctx.lineTo(x + 16, y - 22);
-            ctx.strokeStyle = "#ef4444";
-            ctx.lineWidth = 2;
-            ctx.stroke();
-
-            ctx.fillStyle = "#ef4444";
-            ctx.fillRect(x + 14, y - 40, 36, 22);
-            ctx.strokeStyle = "#ffffff";
-            ctx.strokeRect(x + 14, y - 40, 36, 22);
-            ctx.fillStyle = "#ffffff";
-            ctx.font = "bold 13px monospace";
-            ctx.textAlign = "center";
-            ctx.fillText(`#${item.id}`, x + 32, y - 24);
-          } else if (item.type === "dimension") {
-            const pA = this.projectToOverlay(item.point_a_mm);
-            const pB = this.projectToOverlay(item.point_b_mm);
-            if (!pA || !pB) continue;
-            const x1 = (pA.x - offsetX) * sx;
-            const y1 = (pA.y - offsetY) * sy;
-            const x2 = (pB.x - offsetX) * sx;
-            const y2 = (pB.y - offsetY) * sy;
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x2, y2);
-            ctx.strokeStyle = "#f59e0b";
-            ctx.lineWidth = 2.5;
-            ctx.stroke();
-
-            const mx = (x1 + x2) / 2;
-            const my = (y1 + y2) / 2;
-            const label = `#${item.id} ${item.current_mm.toFixed(2)}mm`;
-            ctx.font = "bold 12px monospace";
-            const tw = ctx.measureText(label).width + 14;
-            ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
-            ctx.fillRect(mx - tw / 2, my - 12, tw, 22);
-            ctx.strokeStyle = "#f59e0b";
-            ctx.strokeRect(mx - tw / 2, my - 12, tw, 22);
-            ctx.fillStyle = "#fde68a";
-            ctx.textAlign = "center";
-            ctx.fillText(label, mx, my + 4);
-          }
-        }
-        resolve(out.toDataURL("image/png"));
-      };
-      img.onerror = () => resolve(baseDataUrl);
-      img.src = baseDataUrl;
-    });
+    const overlay = new Image();
+    overlay.src = "data:image/svg+xml;charset=utf-8," +
+      encodeURIComponent(new XMLSerializer().serializeToString(svg));
+    const base = new Image();
+    base.src = baseDataUrl;
+    try {
+      await Promise.all([base.decode(), overlay.decode()]);
+      const out = document.createElement("canvas");
+      out.width = base.naturalWidth;
+      out.height = base.naturalHeight;
+      const ctx = out.getContext("2d");
+      if (!ctx) return baseDataUrl;
+      ctx.drawImage(base, 0, 0);
+      ctx.scale(out.width / canvas.width, out.height / canvas.height);
+      ctx.drawImage(overlay, host.left - canvas.left, host.top - canvas.top, host.width, host.height);
+      return out.toDataURL("image/png");
+    } catch {
+      return baseDataUrl;
+    }
   }
 
   dispose(): void {
-    if (this.rafId !== null) {
-      window.cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+    if (this.viewer) this.viewer.onAfterRender = null;
     this.resizeObs?.disconnect();
     try {
       this.viewer?.dispose?.();

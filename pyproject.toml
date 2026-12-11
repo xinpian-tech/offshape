@@ -37,3 +37,11 @@ offshape = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["offshape"]
+patch = ["subprocess"]
+sigterm = true
+
+[tool.coverage.paths]
+offshape = ["src/offshape", "*/site-packages/offshape"]

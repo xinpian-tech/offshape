@@ -16,11 +16,12 @@ buildNpmPackage {
       ../web/tsconfig.json
       ../web/index.html
       ../web/scripts
+      ../web/tests/measurements.test.mjs
       ../web/src
     ];
   };
 
-  npmDepsHash = "sha256-2t+N0mxGeeuZAiVQKAKLz4DSi27NaYtxhLe9qXO863U=";
+  npmDepsHash = "sha256-Y+1iFD9MS8MYplNvM5YO36WPG5JB8r+Meoq8t+9nxB4=";
   npmFlags = [ "--ignore-scripts" ];
 
   nativeBuildInputs = [ esbuild ];
@@ -29,6 +30,7 @@ buildNpmPackage {
   buildPhase = ''
     runHook preBuild
     npm run typecheck
+    npm test
     npm run build
     runHook postBuild
   '';

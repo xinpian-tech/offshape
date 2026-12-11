@@ -5,6 +5,8 @@
   "type": "module",
   "description": "Offshape static Web 3D CAD & 2D engineering drawing review/annotation workbench",
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "OFFSHAPE_SOURCEMAP=1 node scripts/build.mjs && node --test tests/browser.mjs",
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs"
   },
@@ -15,6 +17,9 @@
   },
   "devDependencies": {
     "@types/three": "0.187.0",
-    "typescript": "5.8.3"
+    "istanbul-lib-coverage": "3.2.2",
+    "playwright-core": "1.66.0",
+    "typescript": "5.8.3",
+    "v8-to-istanbul": "9.3.0"
   }
 }

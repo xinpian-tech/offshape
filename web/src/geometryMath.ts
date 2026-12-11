@@ -154,39 +154,19 @@ export function computeAnalyticDistance(
   }
 
   // 4. Cylinder axis to parallel Plane
-  if (
-    entryA?.surface_type === "CYLINDER" &&
-    entryB?.surface_type === "PLANE" &&
-    entryA.center_mm &&
-    entryB.center_mm &&
-    entryB.normal
-  ) {
-    const n = normalize(entryB.normal);
-    const signed = dot(sub(entryA.center_mm, entryB.center_mm), n);
-    const pA = entryA.center_mm;
-    const pB = sub(pA, scale(n, signed));
+  const cylinderFirst = entryA?.surface_type === "CYLINDER";
+  const cylinder = cylinderFirst ? entryA : entryB;
+  const plane = cylinderFirst ? entryB : entryA;
+  if (cylinder?.surface_type === "CYLINDER" && plane?.surface_type === "PLANE" &&
+      cylinder.center_mm && plane.center_mm && plane.normal) {
+    const center = cylinder.center_mm;
+    const n = normalize(plane.normal);
+    const signed = dot(sub(center, plane.center_mm), n);
+    const projected = sub(center, scale(n, signed));
     return {
       distance_mm: round3(Math.abs(signed)),
-      point_a_mm: roundVec(pA),
-      point_b_mm: roundVec(pB),
-      method: "axis_to_plane_distance",
-    };
-  }
-  if (
-    entryB?.surface_type === "CYLINDER" &&
-    entryA?.surface_type === "PLANE" &&
-    entryB.center_mm &&
-    entryA.center_mm &&
-    entryA.normal
-  ) {
-    const n = normalize(entryA.normal);
-    const signed = dot(sub(entryB.center_mm, entryA.center_mm), n);
-    const pB = entryB.center_mm;
-    const pA = sub(pB, scale(n, signed));
-    return {
-      distance_mm: round3(Math.abs(signed)),
-      point_a_mm: roundVec(pA),
-      point_b_mm: roundVec(pB),
+      point_a_mm: roundVec(cylinderFirst ? center : projected),
+      point_b_mm: roundVec(cylinderFirst ? projected : center),
       method: "axis_to_plane_distance",
     };
   }

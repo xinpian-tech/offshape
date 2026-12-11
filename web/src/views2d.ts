@@ -48,12 +48,7 @@ export class Views2DPanel {
         const rect = this.stage.getBoundingClientRect();
         const cx = e.clientX - rect.left;
         const cy = e.clientY - rect.top;
-        const nextScale = Math.min(12, Math.max(0.25, this.scale * factor));
-        const ratio = nextScale / this.scale;
-        this.tx = cx - (cx - this.tx) * ratio;
-        this.ty = cy - (cy - this.ty) * ratio;
-        this.scale = nextScale;
-        this.applyTransform();
+        this.zoomBy(factor, cx, cy);
       },
       { passive: false }
     );
@@ -87,10 +82,10 @@ export class Views2DPanel {
     this.resetTransform();
   }
 
-  private zoomBy(factor: number): void {
+  private zoomBy(factor: number, cx?: number, cy?: number): void {
     const rect = this.stage.getBoundingClientRect();
-    const cx = rect.width / 2;
-    const cy = rect.height / 2;
+    cx ??= rect.width / 2;
+    cy ??= rect.height / 2;
     const nextScale = Math.min(12, Math.max(0.25, this.scale * factor));
     const ratio = nextScale / this.scale;
     this.tx = cx - (cx - this.tx) * ratio;

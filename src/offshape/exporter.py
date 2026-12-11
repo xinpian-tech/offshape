@@ -13,9 +13,10 @@ from typing import Any
 
 import build123d as bd
 
-from .drawing import export_four_view_dxf, generate_four_view_svg
+from .drawing import DrawingViews
 from .geometry import GeometryAnalysis, analyze_assembly
 from .loader import LoadedModel
+from .offline import find_static_dir, inline_static_bundle
 from .tessellator import tessellate_assembly
 from .workspace import utc_now_iso
 
@@ -27,35 +28,19 @@ def _safe_filename(name: str) -> str:
     return cleaned or "part"
 
 
-def _export_step(parts: dict[str, bd.Shape], out_dir: Path) -> list[Path]:
-    written: list[Path] = []
-    children: list[bd.Shape] = []
+def _export_parts(parts: dict[str, bd.Shape], out_dir: Path, fmt: str) -> list[Path]:
+    export = bd.export_step if fmt == "step" else bd.export_stl
+    written = []
     for name, shape in parts.items():
-        shape.label = name
-        children.append(shape)
-        part_path = out_dir / f"{_safe_filename(name)}.step"
-        bd.export_step(shape, str(part_path))
-        written.append(part_path)
-
-    assembly = bd.Compound(label="assembly", children=children)
-    asm_path = out_dir / "assembly.step"
-    bd.export_step(assembly, str(asm_path))
-    written.append(asm_path)
-    return written
-
-
-def _export_stl(parts: dict[str, bd.Shape], out_dir: Path) -> list[Path]:
-    written: list[Path] = []
-    for name, shape in parts.items():
-        part_path = out_dir / f"{_safe_filename(name)}.stl"
-        bd.export_stl(shape, str(part_path))
-        written.append(part_path)
-
+        if fmt == "step":
+            shape.label = name
+        path = out_dir / f"{_safe_filename(name)}.{fmt}"
+        export(shape, str(path))
+        written.append(path)
     assembly = bd.Compound(label="assembly", children=list(parts.values()))
-    asm_path = out_dir / "assembly.stl"
-    bd.export_stl(assembly, str(asm_path))
-    written.append(asm_path)
-    return written
+    path = out_dir / f"assembly.{fmt}"
+    export(assembly, str(path))
+    return [*written, path]
 
 
 def _export_3mf(parts: dict[str, bd.Shape], out_dir: Path) -> list[Path]:
@@ -65,12 +50,6 @@ def _export_3mf(parts: dict[str, bd.Shape], out_dir: Path) -> list[Path]:
         shape.label = name
         mesher.add_shape(shape)
     mesher.write(str(out_path))
-    return [out_path]
-
-
-def _export_dxf(parts: dict[str, bd.Shape], out_dir: Path) -> list[Path]:
-    out_path = out_dir / "views.dxf"
-    export_four_view_dxf(parts, str(out_path))
     return [out_path]
 
 
@@ -126,60 +105,14 @@ def _export_pdf(
         proc = subprocess.run(
             [typst_bin, "compile", str(typ_file), str(out_path)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"typst compile failed:\n{proc.stderr}\n{proc.stdout}")
 
     return [out_path]
-
-
-def _inline_static_bundle(static_dir: Path, offline_payload: dict[str, Any]) -> str | None:
-    """Inline built Vite static assets (index.html + assets/*.js + assets/*.css) into one HTML."""
-    index_path = static_dir / "index.html"
-    if not index_path.is_file():
-        return None
-
-    html = index_path.read_text(encoding="utf-8")
-
-    # Inline stylesheet <link rel="stylesheet" ... href="...">
-    def _replace_css(match: re.Match[str]) -> str:
-        href = match.group(1).lstrip("./")
-        css_file = static_dir / href
-        if css_file.is_file():
-            css = css_file.read_text(encoding="utf-8").replace("</style>", "<\\/style>")
-            return f"<style>\n{css}\n</style>"
-        return match.group(0)
-
-    html = re.sub(
-        r'<link[^>]+rel=["\']stylesheet["\'][^>]+href=["\']([^"\']+)["\'][^>]*/?>',
-        _replace_css,
-        html,
-    )
-
-    # Inline module scripts <script type="module" ... src="..."></script>
-    def _replace_js(match: re.Match[str]) -> str:
-        src = match.group(1).lstrip("./")
-        js_file = static_dir / src
-        if js_file.is_file():
-            js = js_file.read_text(encoding="utf-8").replace("</script>", "<\\/script>")
-            return f'<script type="module">\n{js}\n</script>'
-        return match.group(0)
-
-    html = re.sub(
-        r'<script[^>]+src=["\']([^"\']+)["\'][^>]*></script>',
-        _replace_js,
-        html,
-    )
-
-    safe_json = json.dumps(offline_payload, ensure_ascii=False).replace("</", "<\\/")
-    bootstrap_script = f"<script>window.__OFFSHAPE_OFFLINE_DATA__ = {safe_json};</script>\n"
-    if "</head>" in html:
-        html = html.replace("</head>", bootstrap_script + "</head>", 1)
-    else:
-        html = bootstrap_script + html
-    return html
 
 
 def build_offline_viewer_html(
@@ -203,15 +136,10 @@ def build_offline_viewer_html(
     }
 
     if static_dir is None:
-        pkg_static = Path(__file__).resolve().parent / "static"
-        dev_dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
-        if (pkg_static / "index.html").is_file():
-            static_dir = pkg_static
-        elif (dev_dist / "index.html").is_file():
-            static_dir = dev_dist
+        static_dir = find_static_dir()
 
     if static_dir is not None:
-        inlined = _inline_static_bundle(static_dir, offline_payload)
+        inlined = inline_static_bundle(static_dir, offline_payload)
         if inlined is not None:
             return inlined
 
@@ -275,23 +203,24 @@ def export_model(
     if unknown:
         raise ValueError(f"Unsupported export format(s): {unknown}. Allowed: {ALL_FORMATS}")
 
-    analysis = analyze_assembly(loaded.parts, loaded.keepouts)
-    views_svg: str | None = None
-    if any(f in normalized for f in ("pdf", "html")):
-        views_svg = generate_four_view_svg(loaded.parts, title=loaded.model_path.name)
+    needs_svg = "pdf" in normalized or "html" in normalized
+    if needs_svg or "dxf" in normalized:
+        views = DrawingViews(loaded.parts, include_iso=needs_svg)
+    if needs_svg:
+        analysis = analyze_assembly(loaded.parts, loaded.keepouts)
+        views_svg = views.svg(title=loaded.model_path.name)
 
     outputs: dict[str, list[Path]] = {}
-
-    if "step" in normalized:
-        outputs["step"] = _export_step(loaded.parts, out)
-    if "stl" in normalized:
-        outputs["stl"] = _export_stl(loaded.parts, out)
+    for fmt in ("step", "stl"):
+        if fmt in normalized:
+            outputs[fmt] = _export_parts(loaded.parts, out, fmt)
     if "3mf" in normalized:
         outputs["3mf"] = _export_3mf(loaded.parts, out)
     if "dxf" in normalized:
-        outputs["dxf"] = _export_dxf(loaded.parts, out)
+        path = out / "views.dxf"
+        views.write_dxf(str(path))
+        outputs["dxf"] = [path]
     if "pdf" in normalized:
-        assert views_svg is not None
         outputs["pdf"] = _export_pdf(
             loaded.model_path.stem,
             views_svg,
@@ -300,7 +229,6 @@ def export_model(
             paper=paper,
         )
     if "html" in normalized:
-        assert views_svg is not None
         scene = tessellate_assembly(loaded.parts, loaded.keepouts)
         html_text = build_offline_viewer_html(
             model_name=loaded.model_path.name,

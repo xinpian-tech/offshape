@@ -7,11 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import orjson
+
 from .drawing import generate_four_view_svg
 from .geometry import analyze_assembly
 from .loader import load_model
 from .tessellator import tessellate_assembly
-from .workspace import Workspace, atomic_write_json, atomic_write_text, utc_now_iso
+from .workspace import Workspace, atomic_write_bytes, atomic_write_json, atomic_write_text, utc_now_iso
 
 
 @dataclass
@@ -54,7 +56,7 @@ def build_model(
             "updated_at": utc_now_iso(),
         }
 
-        atomic_write_json(rev_dir / "scene.json", scene, indent=0)
+        atomic_write_bytes(rev_dir / "scene.json", orjson.dumps(scene, option=orjson.OPT_APPEND_NEWLINE))
         atomic_write_json(rev_dir / "topology.json", analysis.topology)
         atomic_write_text(rev_dir / "views.svg", views_svg)
         atomic_write_json(rev_dir / "report.json", report)

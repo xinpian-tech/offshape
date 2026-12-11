@@ -7,7 +7,7 @@ import json
 import os
 import re
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,10 +33,8 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
     except Exception:
-        try:
+        with suppress(OSError):
             os.unlink(tmp_name)
-        except OSError:
-            pass
         raise
 
 
@@ -53,9 +51,10 @@ def atomic_write_json(path: Path, payload: Any, *, indent: int = 2) -> None:
 
 def read_json(path: Path) -> dict[str, Any] | None:
     """Read a JSON object from `path`, returning None if missing."""
-    if not path.exists():
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
 
 
 @dataclass(frozen=True)
@@ -100,7 +99,6 @@ class Workspace:
         return self.dir / "commits"
 
     def ensure_dirs(self) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
         self.scene_dir.mkdir(parents=True, exist_ok=True)
         self.commits_dir.mkdir(parents=True, exist_ok=True)
 
@@ -146,39 +144,41 @@ class Workspace:
         return read_json(self.latest_scene_file)
 
     def list_scene_revs(self) -> list[int]:
-        if not self.scene_dir.exists():
-            return []
-        revs: list[int] = []
-        for entry in self.scene_dir.iterdir():
-            if not entry.is_dir():
-                continue
-            m = REV_DIR_RE.match(entry.name)
-            if m and (entry / "report.json").exists():
-                revs.append(int(m.group(1)))
-        return sorted(revs)
+        return list(self._published_ids(self.scene_dir, REV_DIR_RE, "report.json"))
+
+    @staticmethod
+    def _published_ids(
+        directory: Path, pattern: re.Pattern, marker: str, *, after: int = -1, newest_first: bool = False,
+    ) -> Iterator[int]:
+        try:
+            entries = os.scandir(directory)
+        except FileNotFoundError:
+            return
+        candidates = []
+        with entries:
+            for entry in entries:
+                match = pattern.fullmatch(entry.name)
+                if match and (number := int(match[1])) > after and entry.is_dir():
+                    candidates.append((number, entry.path))
+
+        # Latest-only callers stop at the first published directory. An
+        # interrupted write can leave a newer directory without its marker.
+        for number, path in sorted(candidates, reverse=newest_first):
+            if os.path.isfile(os.path.join(path, marker)):
+                yield number
 
     def next_scene_rev(self) -> int:
         latest = self.read_latest_scene()
         latest_rev = int(latest.get("rev", 0)) if latest else 0
-        existing = self.list_scene_revs()
-        max_existing = existing[-1] if existing else 0
-        return max(latest_rev, max_existing) + 1
+        published = self._published_ids(self.scene_dir, REV_DIR_RE, "report.json", newest_first=True)
+        return max(latest_rev, next(published, 0)) + 1
 
-    def list_commit_seqs(self) -> list[int]:
-        if not self.commits_dir.exists():
-            return []
-        seqs: list[int] = []
-        for entry in self.commits_dir.iterdir():
-            if not entry.is_dir():
-                continue
-            m = SEQ_DIR_RE.match(entry.name)
-            if m and (entry / "commit.json").is_file():
-                seqs.append(int(m.group(1)))
-        return sorted(seqs)
+    def list_commit_seqs(self, *, after: int = -1) -> list[int]:
+        return list(self._published_ids(self.commits_dir, SEQ_DIR_RE, "commit.json", after=after))
 
     def latest_commit_seq(self) -> int:
-        seqs = self.list_commit_seqs()
-        return seqs[-1] if seqs else 0
+        published = self._published_ids(self.commits_dir, SEQ_DIR_RE, "commit.json", newest_first=True)
+        return next(published, 0)
 
     def next_commit_seq(self) -> int:
         return self.latest_commit_seq() + 1
@@ -208,20 +208,15 @@ class Workspace:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                os.close(fd)
                 raise RuntimeError(
                     f"Another `offshape serve` instance is already running in {self.root} "
                     f"(lock held on {self.lock_file})."
                 ) from exc
             os.ftruncate(fd, 0)
             os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-            yield fd
-        finally:
             try:
+                yield fd
+            finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        finally:
+            os.close(fd)

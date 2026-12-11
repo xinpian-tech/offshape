@@ -55,3 +55,25 @@ offshape export examples/bracket.py -o exports/bracket --formats step,stl,3mf,dx
 | `offshape progress "msg"` | Atomically update `.offshape/status.json` for live Web UI status banner |
 | `offshape build [MODEL]` | Run model in isolated subprocess, validate B-Rep & pairwise collisions, publish `.offshape/scene/rev_NNNN` |
 | `offshape export [MODEL]` | Export `step`, `stl`, `3mf`, `dxf`, `pdf` (Typst A4/A3 drawing + BOM), and standalone `html` |
+
+## Profiling and coverage
+
+Run these commands from the repository root inside `nix develop`. The queue benchmark measures the median time to fetch the next published commit from a populated workspace. It excludes CLI startup and fixture creation. Change `--commits` to measure how lookup scales with history. The bracket benchmark times fresh CLI processes and profiles a DXF/HTML export with the model already loaded.
+
+```bash
+python benchmarks/review_queue.py --commits 1000 --profile /tmp/queue.prof
+python benchmarks/bracket.py --profile /tmp/bracket.prof
+python -m pstats /tmp/bracket.prof   # enter: sort cumulative, then: stats 20
+```
+
+The Python coverage run includes the CLI and bridge subprocesses started by pytest. The browser test starts an isolated bridge, loads the example bracket in Chromium, submits a marked-up drawing, and reports source-mapped line coverage for the web application.
+
+```bash
+coverage erase
+coverage run -m pytest
+coverage report -m
+cd web
+npm ci --ignore-scripts
+npm test
+npm run test:browser  # requires chromium on PATH or CHROMIUM_BIN=/path/to/chromium
+```

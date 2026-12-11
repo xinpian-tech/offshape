@@ -13,6 +13,7 @@ export interface TopologyEntry {
   part: string;
   kind: "face" | "edge";
   index: number;
+  mesh_index?: number;
   surface_type?: string;
   curve_type?: string;
   center_mm?: Vec3;
