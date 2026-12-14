@@ -258,6 +258,8 @@ class _LNACORSMiddleware(BaseHTTPMiddleware):
         resp = Response(status_code=204) if request.method == "OPTIONS" else await call_next(request)
 
         resp.headers["Access-Control-Allow-Private-Network"] = "true"
+        # Prevent browsers from applying multi-year heuristic caching on Nix store files (mtime=1970)
+        resp.headers["Cache-Control"] = "no-store, max-age=0"
         if origin and origin_ok:
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers["Vary"] = "Origin"

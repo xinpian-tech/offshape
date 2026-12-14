@@ -24,7 +24,7 @@ def inline_static_bundle(static_dir: Path, offline_payload: dict[str, Any]) -> s
 
     # Inline stylesheet <link rel="stylesheet" ... href="...">
     def _replace_css(match: re.Match[str]) -> str:
-        href = match.group(1).lstrip("./")
+        href = match.group(1).split("?", 1)[0].lstrip("./")
         css_file = static_dir / href
         if css_file.is_file():
             css = css_file.read_text(encoding="utf-8").replace("</style>", "<\\/style>")
@@ -39,7 +39,7 @@ def inline_static_bundle(static_dir: Path, offline_payload: dict[str, Any]) -> s
 
     # Inline module scripts <script type="module" ... src="..."></script>
     def _replace_js(match: re.Match[str]) -> str:
-        src = match.group(1).lstrip("./")
+        src = match.group(1).split("?", 1)[0].lstrip("./")
         js_file = static_dir / src
         if js_file.is_file():
             js = js_file.read_text(encoding="utf-8").replace("</script>", "<\\/script>")
