@@ -16,12 +16,14 @@ export class Views2DPanel {
     this.hostEl.classList.add("os-2d-root");
 
     const bar = document.createElement("div");
-    bar.className = "os-2d-controls";
+    bar.className = "os-2d-scope";
     bar.innerHTML = `
-      <span class="os-2d-badge">OCCT HLRBRep_Algo 1:1 Vector Views</span>
-      <button type="button" class="os-btn-sm" data-act="zoom-in">+</button>
-      <button type="button" class="os-btn-sm" data-act="zoom-out">&minus;</button>
-      <button type="button" class="os-btn-sm" data-act="reset">Fit</button>
+      <span class="os-2d-badge">Orthographic Vector Views (1:1 mm)</span>
+      <div class="os-segmented os-segmented--auto" role="group" aria-label="Drawing zoom controls">
+        <button type="button" class="os-seg-btn" data-act="zoom-out" aria-label="Zoom out" title="Zoom out">&minus;</button>
+        <button type="button" class="os-seg-btn" data-act="reset" title="Fit drawing to view">Fit</button>
+        <button type="button" class="os-seg-btn" data-act="zoom-in" aria-label="Zoom in" title="Zoom in">+</button>
+      </div>
     `;
     this.hostEl.appendChild(bar);
 

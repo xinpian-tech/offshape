@@ -131,8 +131,8 @@ export class CadViewport3D {
     this.emptyBanner.className = "os-3d-empty";
     this.emptyBanner.innerHTML = `
       <div class="os-empty-card">
-        <h3>Empty Workspace (0 &rarr; 1 Bootstrap)</h3>
-        <p>Describe the mechanical part you want to design in the <strong>Global Prompt</strong> panel on the right and press <strong>Commit</strong>, or run <code>offshape build model.py</code>.</p>
+        <h3>No Model Loaded</h3>
+        <p>Describe the mechanical part you want to design in <strong>Review notes</strong> on the right and click <strong>Send Review</strong>, or run <code>offshape build model.py</code>.</p>
       </div>
     `;
     this.hostEl.appendChild(this.emptyBanner);
@@ -145,7 +145,7 @@ export class CadViewport3D {
       cadWidth,
       height,
       treeWidth: 220,
-      theme: "dark",
+      theme: "light",
       glass: false,
       tools: true,
       pinning: false,
@@ -164,7 +164,7 @@ export class CadViewport3D {
         cadWidth,
         height,
         treeWidth: 220,
-        theme: "dark",
+        theme: "light",
         tools: true,
       } as any,
       (change) => {
@@ -335,10 +335,10 @@ export class CadViewport3D {
     const elems: string[] = [
       `<defs>
         <marker id="os-dim-end" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#C97A00"/>
         </marker>
         <marker id="os-dim-start" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 10 1 L 0 5 L 10 9 z" fill="#f59e0b"/>
+          <path d="M 10 1 L 0 5 L 10 9 z" fill="#C97A00"/>
         </marker>
       </defs>`,
     ];
@@ -349,10 +349,10 @@ export class CadViewport3D {
         if (!p || !p.visible) continue;
         elems.push(
           `<g class="os-pin-marker">
-            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4.5" fill="#ef4444" stroke="#ffffff" stroke-width="1.5"/>
-            <line x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" x2="${(p.x + 14).toFixed(1)}" y2="${(p.y - 18).toFixed(1)}" stroke="#ef4444" stroke-width="1.5"/>
-            <rect x="${(p.x + 12).toFixed(1)}" y="${(p.y - 32).toFixed(1)}" width="28" height="19" rx="5" fill="#ef4444" stroke="#ffffff" stroke-width="1.2"/>
-            <text x="${(p.x + 26).toFixed(1)}" y="${(p.y - 19).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="700" font-family="monospace">#${item.id}</text>
+            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4.5" fill="#D93025" stroke="#ffffff" stroke-width="1.5"/>
+            <line x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" x2="${(p.x + 14).toFixed(1)}" y2="${(p.y - 18).toFixed(1)}" stroke="#D93025" stroke-width="1.5"/>
+            <rect x="${(p.x + 12).toFixed(1)}" y="${(p.y - 32).toFixed(1)}" width="28" height="19" rx="4" fill="#D93025" stroke="#ffffff" stroke-width="1.2"/>
+            <text x="${(p.x + 26).toFixed(1)}" y="${(p.y - 19).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="700" font-family="Menlo, Monaco, monospace">#${item.id}</text>
           </g>`
         );
         if (item.drag_delta_mm && item.drag_delta_mm.some((v) => Math.abs(v) > 1e-4)) {
@@ -364,7 +364,7 @@ export class CadViewport3D {
           const p2 = this.projectToOverlay(targetPt);
           if (p2 && p2.visible) {
             elems.push(
-              `<line x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="#22c55e" stroke-width="2" stroke-dasharray="4,2" marker-end="url(#os-dim-end)"/>`
+              `<line x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="#1E8E3E" stroke-width="2" stroke-dasharray="4,2" marker-end="url(#os-dim-end)"/>`
             );
           }
         }
@@ -374,13 +374,13 @@ export class CadViewport3D {
         if (!pA || !pB || (!pA.visible && !pB.visible)) continue;
         const mx = (pA.x + pB.x) / 2;
         const my = (pA.y + pB.y) / 2;
-        const label = `#${item.id} ${item.current_mm.toFixed(2)}mm`;
-        const boxW = Math.max(76, label.length * 6.8 + 12);
+        const label = `#${item.id} ${item.current_mm.toFixed(2)} mm`;
+        const boxW = Math.max(82, label.length * 6.8 + 14);
         elems.push(
           `<g class="os-dim-marker">
-            <line x1="${pA.x.toFixed(1)}" y1="${pA.y.toFixed(1)}" x2="${pB.x.toFixed(1)}" y2="${pB.y.toFixed(1)}" stroke="#f59e0b" stroke-width="2" marker-start="url(#os-dim-start)" marker-end="url(#os-dim-end)"/>
-            <rect x="${(mx - boxW / 2).toFixed(1)}" y="${(my - 11).toFixed(1)}" width="${boxW.toFixed(1)}" height="20" rx="4" fill="#0f172a" fill-opacity="0.9" stroke="#f59e0b" stroke-width="1.2"/>
-            <text x="${mx.toFixed(1)}" y="${(my + 3).toFixed(1)}" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700" font-family="monospace">${label}</text>
+            <line x1="${pA.x.toFixed(1)}" y1="${pA.y.toFixed(1)}" x2="${pB.x.toFixed(1)}" y2="${pB.y.toFixed(1)}" stroke="#C97A00" stroke-width="2" marker-start="url(#os-dim-start)" marker-end="url(#os-dim-end)"/>
+            <rect x="${(mx - boxW / 2).toFixed(1)}" y="${(my - 11).toFixed(1)}" width="${boxW.toFixed(1)}" height="20" rx="4" fill="#FFFFFF" fill-opacity="0.96" stroke="#C97A00" stroke-width="1.2"/>
+            <text x="${mx.toFixed(1)}" y="${(my + 3).toFixed(1)}" text-anchor="middle" fill="#1F2937" font-size="10.5" font-weight="700" font-family="Menlo, Monaco, monospace">${label}</text>
           </g>`
         );
       }

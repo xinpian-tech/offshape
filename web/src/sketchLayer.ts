@@ -19,42 +19,63 @@ export class SketchOverlay {
   private bgLayer: Konva.Layer | null = null;
   private drawLayer: Konva.Layer | null = null;
   private tool: SketchTool = "arrow";
-  private color = "#ef4444";
+  private color = "#D93025";
   private strokeWidth = 3.5;
   private shapesStack: Konva.Node[] = [];
   private activeNode: Konva.Node | null = null;
   private startPos: { x: number; y: number } | null = null;
   private resolver: ((res: SketchResult | null) => void) | null = null;
+  private keyHandler: ((e: KeyboardEvent) => void) | null = null;
 
   constructor() {
     this.modal = document.createElement("div");
     this.modal.className = "os-sketch-modal";
+    this.modal.setAttribute("role", "dialog");
+    this.modal.setAttribute("aria-modal", "true");
+    this.modal.setAttribute("aria-label", "Sketch Markup");
     this.modal.style.display = "none";
     this.modal.innerHTML = `
-      <div class="os-sketch-toolbar">
-        <span class="os-sketch-title">✏️ Sketch 2D (Locked Camera)</span>
-        <div class="os-sketch-tools">
-          <button type="button" class="os-tool-btn active" data-tool="arrow">↗ Arrow</button>
-          <button type="button" class="os-tool-btn" data-tool="freehand">✎ Pen</button>
-          <button type="button" class="os-tool-btn" data-tool="rect">▭ Box</button>
-          <button type="button" class="os-tool-btn" data-tool="ellipse">◯ Circle</button>
-          <button type="button" class="os-tool-btn" data-tool="label">💬 Label</button>
+      <div class="os-sketch-sheet">
+        <div class="os-sketch-toolbar">
+          <span class="os-sketch-title">Sketch Markup</span>
+          <div class="os-segmented os-segmented--auto" role="radiogroup" aria-label="Drawing tools">
+            <button type="button" class="os-seg-btn active" role="radio" aria-checked="true" data-tool="arrow">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13L13 3M7 3h6v6"/></svg>
+              <span>Arrow</span>
+            </button>
+            <button type="button" class="os-seg-btn" role="radio" aria-checked="false" data-tool="freehand">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 13.5l2.5-.7 8-8-1.8-1.8-8 8-.7 2.5z"/></svg>
+              <span>Pen</span>
+            </button>
+            <button type="button" class="os-seg-btn" role="radio" aria-checked="false" data-tool="rect">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="9" rx="1"/></svg>
+              <span>Box</span>
+            </button>
+            <button type="button" class="os-seg-btn" role="radio" aria-checked="false" data-tool="ellipse">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="5"/></svg>
+              <span>Circle</span>
+            </button>
+            <button type="button" class="os-seg-btn" role="radio" aria-checked="false" data-tool="label">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11v7.5H7l-2.5 2v-2h-2z"/></svg>
+              <span>Callout</span>
+            </button>
+          </div>
+          <div class="os-sketch-colors" role="radiogroup" aria-label="Ink color">
+            <button type="button" class="os-swatch active" data-color="#D93025" aria-label="Red ink" style="background:#D93025"></button>
+            <button type="button" class="os-swatch" data-color="#C97A00" aria-label="Amber ink" style="background:#C97A00"></button>
+            <button type="button" class="os-swatch" data-color="#1E8E3E" aria-label="Green ink" style="background:#1E8E3E"></button>
+            <button type="button" class="os-swatch" data-color="#0A64FF" aria-label="Blue ink" style="background:#0A64FF"></button>
+          </div>
+          <div class="os-sketch-actions">
+            <button type="button" class="os-tb-btn" data-act="undo">Undo</button>
+            <button type="button" class="os-tb-btn" data-act="clear">Clear</button>
+            <input type="text" class="os-input os-sketch-comment" aria-label="Sketch note" placeholder="Describe the requested change…" />
+            <button type="button" class="os-btn" data-act="cancel">Cancel</button>
+            <button type="button" class="os-btn os-btn-primary" data-act="save">Add Sketch</button>
+          </div>
         </div>
-        <div class="os-sketch-colors">
-          <button type="button" class="os-swatch active" data-color="#ef4444" style="background:#ef4444"></button>
-          <button type="button" class="os-swatch" data-color="#f59e0b" style="background:#f59e0b"></button>
-          <button type="button" class="os-swatch" data-color="#22c55e" style="background:#22c55e"></button>
-          <button type="button" class="os-swatch" data-color="#38bdf8" style="background:#38bdf8"></button>
-        </div>
-        <div class="os-sketch-actions">
-          <button type="button" class="os-btn-sm" data-act="undo">Undo</button>
-          <button type="button" class="os-btn-sm" data-act="clear">Clear</button>
-          <input type="text" class="os-sketch-comment" placeholder="Describe what this sketch asks the Agent to change..." />
-          <button type="button" class="os-btn-primary" data-act="save">Save Sketch</button>
-          <button type="button" class="os-btn-sm" data-act="cancel">Cancel</button>
-        </div>
+        <div class="os-sketch-canvas-host"></div>
       </div>
-      <div class="os-sketch-canvas-host"></div>
     `;
     document.body.appendChild(this.modal);
 
@@ -66,8 +87,12 @@ export class SketchOverlay {
       const toolBtn = target.closest("[data-tool]") as HTMLElement | null;
       if (toolBtn) {
         this.tool = toolBtn.dataset.tool as SketchTool;
-        this.modal.querySelectorAll("[data-tool]").forEach((el) => el.classList.remove("active"));
+        this.modal.querySelectorAll("[data-tool]").forEach((el) => {
+          el.classList.remove("active");
+          el.setAttribute("aria-checked", "false");
+        });
         toolBtn.classList.add("active");
+        toolBtn.setAttribute("aria-checked", "true");
         return;
       }
 
@@ -93,6 +118,14 @@ export class SketchOverlay {
     this.commentInput.value = "";
     this.shapesStack = [];
     this.stageWrap.innerHTML = "";
+
+    this.keyHandler = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        this.close(null);
+      }
+    };
+    window.addEventListener("keydown", this.keyHandler);
 
     return new Promise((resolve) => {
       this.resolver = resolve;
@@ -283,6 +316,10 @@ export class SketchOverlay {
   }
 
   private close(result: SketchResult | null): void {
+    if (this.keyHandler) {
+      window.removeEventListener("keydown", this.keyHandler);
+      this.keyHandler = null;
+    }
     this.modal.style.display = "none";
     this.stage?.destroy();
     this.stage = null;
