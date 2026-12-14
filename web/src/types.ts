@@ -92,6 +92,12 @@ export interface ServerStatus {
   message: string;
   updated_at?: string;
   traceback?: string;
+  phase?: string;
+  step?: number;
+  total_steps?: number;
+  progress?: number;
+  started_at_ms?: number;
+  model_name?: string;
 }
 
 export interface PinAnnotation {

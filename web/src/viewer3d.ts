@@ -105,13 +105,23 @@ function parsePick(
 export class CadViewport3D {
   private display: Display | null = null;
   private viewer: Viewer | null = null;
+  private canvasWrap: HTMLDivElement;
   private overlaySvg: SVGSVGElement;
   private topology: Record<string, TopologyEntry> = {};
   private annotations: AnnotationItem[] = [];
   private resizeObs: ResizeObserver | null = null;
+  private animMutObs: MutationObserver | null = null;
+  private explodeSliderEl: HTMLInputElement | null = null;
+  private explodePctEl: HTMLSpanElement | null = null;
+  private splitterXEl: HTMLDivElement | null = null;
+  private splitterYEl: HTMLDivElement | null = null;
+  private userTreeWidth: number | null = null;
+  private userTreeHeightRatio: number | null = null;
+  private lastComputedTreeW = 220;
+  private lastComputedTreeH = 340;
+  private lastComputedBodyH = 600;
   private hasScene = false;
   private activeCamera: THREE.Camera | null = null;
-  private emptyBanner: HTMLElement;
 
   constructor(
     private readonly hostEl: HTMLElement,
@@ -119,32 +129,25 @@ export class CadViewport3D {
   ) {
     this.hostEl.classList.add("os-3d-root");
 
-    const canvasWrap = document.createElement("div");
-    canvasWrap.className = "os-3d-tcv-host";
-    this.hostEl.appendChild(canvasWrap);
+    this.canvasWrap = document.createElement("div");
+    this.canvasWrap.className = "os-3d-tcv-host is-empty";
+    this.hostEl.appendChild(this.canvasWrap);
 
     this.overlaySvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     this.overlaySvg.setAttribute("class", "os-3d-overlay");
     this.hostEl.appendChild(this.overlaySvg);
 
-    this.emptyBanner = document.createElement("div");
-    this.emptyBanner.className = "os-3d-empty";
-    this.emptyBanner.innerHTML = `
-      <div class="os-empty-card">
-        <h3>No Model Loaded</h3>
-        <p>Describe the mechanical part you want to design in <strong>Review notes</strong> on the right and click <strong>Copy Prompt</strong> to paste into your AI assistant, or run <code>offshape build model.py</code>.</p>
-      </div>
-    `;
-    this.hostEl.appendChild(this.emptyBanner);
-
     const rect = this.hostEl.getBoundingClientRect();
-    const cadWidth = Math.max(360, Math.floor((rect.width || 900) - 220));
-    const height = Math.max(320, Math.floor(rect.height || 640));
+    const treeWidth = 220;
+    const cadWidth = Math.max(360, Math.floor((rect.width || 900) - treeWidth - 1));
+    const height = Math.max(280, Math.floor((rect.height || 640) - 32));
+    const treeHeight = Math.round(height * 0.56);
 
-    this.display = new Display(canvasWrap, {
+    this.display = new Display(this.canvasWrap, {
       cadWidth,
       height,
-      treeWidth: 220,
+      treeWidth,
+      treeHeight,
       theme: "light",
       glass: false,
       tools: true,
@@ -163,7 +166,8 @@ export class CadViewport3D {
       {
         cadWidth,
         height,
-        treeWidth: 220,
+        treeWidth,
+        treeHeight,
         theme: "light",
         tools: true,
       } as any,
@@ -175,24 +179,338 @@ export class CadViewport3D {
             this.onPick(parsed);
           }
         }
+        if (change?.animationSliderValue !== undefined) {
+          this.syncExplodeSliderUi(Number(change.animationSliderValue.new));
+        }
+        if (change?.animationMode !== undefined) {
+          this.syncExplodeSliderUi();
+          window.requestAnimationFrame(() => this.positionExplodePopover());
+        }
       }
     );
 
+    this.installSidebarSplitters();
+    this.enhanceExplodePopover();
     this.resizeObs = new ResizeObserver(() => this.handleResize());
     this.resizeObs.observe(this.hostEl);
+  }
+
+  /**
+   * Install OS X Yosemite NSSplitView 1px thin dividers (6px grab hot-zones) on the left sidebar:
+   * - Vertical splitter (.os-tcv-splitter-x): resizes left sidebar width vs. 3D viewport
+   * - Horizontal splitter (.os-tcv-splitter-y): resizes upper Assembly Tree vs. bottom Info pane
+   */
+  private installSidebarSplitters(): void {
+    const navEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_navigation");
+    const treeEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_tree");
+    if (!navEl || !treeEl) return;
+
+    const splitX = document.createElement("div");
+    splitX.className = "os-tcv-splitter-x";
+    splitX.tabIndex = 0;
+    splitX.setAttribute("role", "separator");
+    splitX.setAttribute("aria-orientation", "vertical");
+    splitX.setAttribute("aria-label", "Resize assembly tree sidebar width");
+    splitX.title = "Drag to resize sidebar width (double-click to reset)";
+    navEl.appendChild(splitX);
+    this.splitterXEl = splitX;
+
+    let draggingX = false;
+    let startClientX = 0;
+    let startTreeW = 220;
+
+    splitX.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      draggingX = true;
+      startClientX = e.clientX;
+      startTreeW = this.lastComputedTreeW;
+      splitX.dataset.dragging = "true";
+      document.body.classList.add("os-is-resizing-col");
+      splitX.setPointerCapture(e.pointerId);
+    });
+
+    splitX.addEventListener("pointermove", (e) => {
+      if (!draggingX) return;
+      this.userTreeWidth = Math.round(startTreeW + (e.clientX - startClientX));
+      this.handleResize();
+    });
+
+    const endDragX = () => {
+      if (!draggingX) return;
+      draggingX = false;
+      delete splitX.dataset.dragging;
+      document.body.classList.remove("os-is-resizing-col");
+      splitX.blur();
+    };
+    splitX.addEventListener("pointerup", endDragX);
+    splitX.addEventListener("pointercancel", endDragX);
+
+    splitX.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      this.userTreeWidth = null;
+      this.handleResize();
+    });
+
+    splitX.addEventListener("keydown", (e) => {
+      const step = e.shiftKey ? 32 : 12;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        this.userTreeWidth = this.lastComputedTreeW - step;
+        this.handleResize();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        this.userTreeWidth = this.lastComputedTreeW + step;
+        this.handleResize();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        this.userTreeWidth = 148;
+        this.handleResize();
+      }
+    });
+
+    const splitY = document.createElement("div");
+    splitY.className = "os-tcv-splitter-y";
+    splitY.tabIndex = 0;
+    splitY.setAttribute("role", "separator");
+    splitY.setAttribute("aria-orientation", "horizontal");
+    splitY.setAttribute("aria-label", "Resize assembly tree height");
+    splitY.title = "Drag to resize tree and info panes (double-click to reset)";
+    treeEl.appendChild(splitY);
+    this.splitterYEl = splitY;
+
+    let draggingY = false;
+    let startClientY = 0;
+    let startTreeH = 340;
+
+    splitY.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      draggingY = true;
+      startClientY = e.clientY;
+      startTreeH = this.lastComputedTreeH;
+      splitY.dataset.dragging = "true";
+      document.body.classList.add("os-is-resizing-row");
+      splitY.setPointerCapture(e.pointerId);
+    });
+
+    splitY.addEventListener("pointermove", (e) => {
+      if (!draggingY) return;
+      const nextH = Math.round(startTreeH + (e.clientY - startClientY));
+      this.userTreeHeightRatio = nextH / Math.max(1, this.lastComputedBodyH);
+      this.handleResize();
+    });
+
+    const endDragY = () => {
+      if (!draggingY) return;
+      draggingY = false;
+      delete splitY.dataset.dragging;
+      document.body.classList.remove("os-is-resizing-row");
+      splitY.blur();
+    };
+    splitY.addEventListener("pointerup", endDragY);
+    splitY.addEventListener("pointercancel", endDragY);
+
+    splitY.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      this.userTreeHeightRatio = null;
+      this.handleResize();
+    });
+
+    splitY.addEventListener("keydown", (e) => {
+      const step = e.shiftKey ? 32 : 12;
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        this.userTreeHeightRatio =
+          (this.lastComputedTreeH - step) / Math.max(1, this.lastComputedBodyH);
+        this.handleResize();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        this.userTreeHeightRatio =
+          (this.lastComputedTreeH + step) / Math.max(1, this.lastComputedBodyH);
+        this.handleResize();
+      }
+    });
+  }
+
+  private enhanceExplodePopover(): void {
+    const animEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_animation");
+    if (!animEl) return;
+
+    animEl.setAttribute("role", "dialog");
+    animEl.setAttribute("aria-modal", "false");
+    animEl.setAttribute("aria-label", "Explode assembly");
+
+    const titleEl = document.createElement("span");
+    titleEl.className = "os-explode-label";
+    titleEl.textContent = "Explode:";
+    animEl.insertBefore(titleEl, animEl.firstChild);
+
+    const slider = animEl.querySelector<HTMLInputElement>(".tcv_animation_slider");
+    this.explodeSliderEl = slider;
+    if (slider) {
+      slider.setAttribute("aria-label", "Explode distance");
+      slider.addEventListener("input", () => this.syncExplodeSliderUi());
+
+      const pctEl = document.createElement("span");
+      pctEl.className = "os-explode-pct";
+      pctEl.textContent = "0%";
+      this.explodePctEl = pctEl;
+      const sliderWrap = slider.parentElement;
+      if (sliderWrap && sliderWrap.parentElement === animEl) {
+        sliderWrap.classList.add("os-explode-slider-wrap");
+        animEl.insertBefore(pctEl, sliderWrap.nextSibling);
+      } else {
+        animEl.appendChild(pctEl);
+      }
+    }
+
+    const transportGroup = document.createElement("span");
+    transportGroup.className = "os-explode-transport";
+    transportGroup.setAttribute("role", "group");
+    transportGroup.setAttribute("aria-label", "Explode animation playback");
+    for (const cls of [".tcv_play", ".tcv_pause", ".tcv_stop"]) {
+      const btn = animEl.querySelector<HTMLElement>(cls);
+      const wrap = btn?.parentElement?.parentElement === animEl ? btn.parentElement : btn;
+      if (wrap) transportGroup.appendChild(wrap);
+    }
+    if (transportGroup.childNodes.length > 0) {
+      animEl.appendChild(transportGroup);
+    }
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "os-explode-close";
+    closeBtn.setAttribute("aria-label", "Close explode popover");
+    closeBtn.title = "Exit explode view and reassemble parts";
+    closeBtn.innerHTML = `<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6"/></svg>`;
+    closeBtn.addEventListener("click", () => {
+      this.canvasWrap.querySelector<HTMLElement>(".tcv_button_explode")?.click();
+    });
+    animEl.appendChild(closeBtn);
+
+    this.syncExplodeSliderUi();
+
+    this.animMutObs = new MutationObserver(() => {
+      if (animEl.style.display !== "none") {
+        this.syncExplodeSliderUi();
+        this.positionExplodePopover();
+      }
+    });
+    this.animMutObs.observe(animEl, { attributes: true, attributeFilter: ["style"] });
+  }
+
+  private syncExplodeSliderUi(overrideVal?: number): void {
+    const slider = this.explodeSliderEl;
+    if (!slider) return;
+    const raw =
+      typeof overrideVal === "number" && !Number.isNaN(overrideVal)
+        ? overrideVal
+        : Number(slider.value || 0);
+    const max = Number(slider.max || 1000) || 1000;
+    const pct = Math.min(100, Math.max(0, Math.round((raw / max) * 100)));
+    slider.style.setProperty("--os-slider-pct", `${pct}%`);
+    if (this.explodePctEl) {
+      this.explodePctEl.textContent = `${pct}%`;
+    }
+  }
+
+  private positionExplodePopover(): void {
+    const animEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_animation");
+    const viewEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_view");
+    if (!animEl || !viewEl || animEl.style.display === "none") return;
+
+    let anchorEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_button_explode");
+    if (!anchorEl || anchorEl.getBoundingClientRect().width === 0) {
+      anchorEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_more-btn");
+    }
+    if (!anchorEl) return;
+
+    const hostRect = this.hostEl.getBoundingClientRect();
+    const viewRect = viewEl.getBoundingClientRect();
+    const btnRect = anchorEl.getBoundingClientRect();
+    if (viewRect.width <= 0 || btnRect.width <= 0) return;
+
+    const popW = animEl.offsetWidth || 308;
+    const btnCenterInView = btnRect.left + btnRect.width / 2 - viewRect.left;
+    /* Keep popover clear of the left Tree/Clip/Material tabs whenever the button sits over the 3D canvas */
+    const minLeft = btnCenterInView >= 20 ? 6 : hostRect.left - viewRect.left + 8;
+    const maxLeft = hostRect.right - viewRect.left - popW - 8;
+    const clampedLeft = Math.round(
+      Math.min(Math.max(minLeft, btnCenterInView - popW / 2), Math.max(minLeft, maxLeft))
+    );
+    const arrowX = Math.round(
+      Math.min(Math.max(12, btnCenterInView - clampedLeft - 5), popW - 22)
+    );
+
+    animEl.style.setProperty("--os-explode-left", `${clampedLeft}px`);
+    animEl.style.setProperty("--os-explode-arrow-x", `${arrowX}px`);
   }
 
   private handleResize(): void {
     if (!this.viewer || !this.display) return;
     const rect = this.hostEl.getBoundingClientRect();
     if (rect.width < 120 || rect.height < 120) return;
-    const treeW = rect.width > 760 ? 220 : 165;
-    const cadWidth = Math.max(240, Math.floor(rect.width - treeW));
-    const height = Math.max(240, Math.floor(rect.height));
+    const toolbarEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_toolbar");
+    const toolbarH = toolbarEl ? Math.ceil(toolbarEl.getBoundingClientRect().height) || 32 : 32;
+
+    const minTreeW = 148;
+    const minCadW = 220;
+    const maxTreeW = Math.max(minTreeW, Math.min(460, Math.floor(rect.width - minCadW - 1)));
+    const defaultTreeW = rect.width > 760 ? 220 : 168;
+    const rawTreeW = this.userTreeWidth ?? defaultTreeW;
+    const treeW = Math.min(maxTreeW, Math.max(minTreeW, Math.round(rawTreeW)));
+
+    const cadWidth = Math.max(minCadW, Math.floor(rect.width - treeW - 1));
+    const height = Math.max(200, Math.floor(rect.height - toolbarH));
+
+    const minTreeH = 110;
+    const minInfoH = 76;
+    const maxTreeH = Math.max(minTreeH, height - minInfoH);
+    const ratio = this.userTreeHeightRatio ?? 0.56;
+    const treeH = Math.min(maxTreeH, Math.max(minTreeH, Math.round(height * ratio)));
+    const infoH = Math.max(minInfoH, height - treeH);
+
+    this.lastComputedTreeW = treeW;
+    this.lastComputedTreeH = treeH;
+    this.lastComputedBodyH = height;
+
     try {
+      (this.viewer as any).state?.set?.("treeHeight", treeH);
       (this.viewer as any).resizeCadView?.(cadWidth, treeW, height, false);
     } catch {
       // ignore during transitions
+    }
+
+    const navEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_navigation");
+    const treeEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_tree");
+    const infoWrapEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_info_wrapper");
+    const infoEl = this.canvasWrap.querySelector<HTMLElement>(".tcv_cad_info");
+    if (navEl) navEl.style.width = `${treeW}px`;
+    if (treeEl) treeEl.style.height = `${treeH}px`;
+    if (infoWrapEl) infoWrapEl.style.height = `${infoH}px`;
+    if (infoEl) infoEl.style.height = `${infoH}px`;
+
+    if (this.splitterXEl) {
+      this.splitterXEl.setAttribute("aria-valuemin", String(minTreeW));
+      this.splitterXEl.setAttribute("aria-valuemax", String(maxTreeW));
+      this.splitterXEl.setAttribute("aria-valuenow", String(treeW));
+      this.splitterXEl.dataset.atMin = String(treeW <= minTreeW);
+      this.splitterXEl.dataset.atMax = String(treeW >= maxTreeW);
+    }
+    if (this.splitterYEl) {
+      this.splitterYEl.setAttribute("aria-valuemin", String(minTreeH));
+      this.splitterYEl.setAttribute("aria-valuemax", String(maxTreeH));
+      this.splitterYEl.setAttribute("aria-valuenow", String(treeH));
+      this.splitterYEl.dataset.atMin = String(treeH <= minTreeH);
+      this.splitterYEl.dataset.atMax = String(treeH >= maxTreeH);
+    }
+
+    this.positionExplodePopover();
+    if (this.annotations.some((item) => item.type === "pin" || item.type === "dimension")) {
+      this.drawOverlay();
     }
   }
 
@@ -211,7 +529,7 @@ export class CadViewport3D {
     if (!payload || !payload.shapes) {
       this.hasScene = false;
       this.overlaySvg.replaceChildren();
-      this.emptyBanner.style.display = "flex";
+      this.canvasWrap.classList.add("is-empty");
       try {
         this.viewer.clear();
       } catch {
@@ -221,7 +539,7 @@ export class CadViewport3D {
     }
 
     const prevCam = preserveCamera && this.hasScene ? this.getCameraSnapshot() : null;
-    this.emptyBanner.style.display = "none";
+    this.canvasWrap.classList.remove("is-empty");
     const shapes = decodeSceneToShapes(payload);
 
     try {
@@ -261,6 +579,7 @@ export class CadViewport3D {
 
     this.hasScene = true;
     this.activeCamera = (this.viewer as any)?.camera?.getCamera?.() ?? null;
+    this.handleResize();
     if (prevCam) {
       this.restoreCameraSnapshot(prevCam);
     }
@@ -391,7 +710,8 @@ export class CadViewport3D {
 
   /** Capture raw 3D viewport image as PNG data URL. */
   async captureRawPng(): Promise<string | null> {
-    if (this.viewer && this.hasScene) {
+    if (!this.hasScene) return null;
+    if (this.viewer) {
       try {
         const res = await this.viewer.captureView({ view: "current" } as any);
         if (res?.dataUrl) return res.dataUrl;
@@ -444,6 +764,7 @@ export class CadViewport3D {
 
   dispose(): void {
     if (this.viewer) this.viewer.onAfterRender = null;
+    this.animMutObs?.disconnect();
     this.resizeObs?.disconnect();
     try {
       this.viewer?.dispose?.();

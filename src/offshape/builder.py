@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,12 +35,56 @@ def build_model(
     ws = workspace or Workspace.from_path(mpath.parent)
     ws.ensure_dirs()
 
+    now_ms = int(time.time() * 1000)
+    prev_status = ws.read_status() or {}
+    prev_start = prev_status.get("started_at_ms")
+    if (
+        prev_status.get("state") == "working"
+        and isinstance(prev_start, int)
+        and 0 <= (now_ms - prev_start) < 600_000
+    ):
+        started_at_ms = prev_start
+    else:
+        started_at_ms = now_ms
+
+    def _emit_stage(step: int, phase: str, progress: float, message: str) -> None:
+        ws.write_status(
+            state="working",
+            message=message,
+            phase=phase,
+            step=step,
+            total_steps=5,
+            progress=progress,
+            started_at_ms=started_at_ms,
+            model_name=mpath.name,
+        )
+
     try:
+        _emit_stage(1, "load", 0.14, f"Executing {mpath.name}…")
         loaded = load_model(mpath)
+
+        n_parts = len(loaded.parts)
+        part_word = "part" if n_parts == 1 else "parts"
+        _emit_stage(
+            2,
+            "analyze",
+            0.38,
+            f"Validating B-Rep geometry and checking collisions ({n_parts} {part_word})…",
+        )
         analysis = analyze_assembly(loaded.parts, loaded.keepouts)
+
+        _emit_stage(
+            3,
+            "tessellate",
+            0.62,
+            f"Tessellating 3D assembly meshes ({n_parts} {part_word})…",
+        )
         scene = tessellate_assembly(loaded.parts, loaded.keepouts)
+
+        _emit_stage(4, "drawing", 0.82, "Projecting 2D orthographic HLR views…")
         views_svg = generate_four_view_svg(loaded.parts, title=mpath.name)
 
+        _emit_stage(5, "publish", 0.95, "Publishing scene revision…")
         rev = ws.next_scene_rev()
         rev_dir = ws.rev_dir(rev)
         rev_dir.mkdir(parents=True, exist_ok=True)
@@ -71,9 +116,13 @@ def build_model(
         )
 
         if report["valid"]:
+            keepout_note = (
+                f", {len(loaded.keepouts)} keepout" if loaded.keepouts else ""
+            )
+            part_word = "part" if len(loaded.parts) == 1 else "parts"
             ws.write_status(
                 state="idle",
-                message=f"Built rev {rev} ({len(loaded.parts)} parts, 0 collisions)",
+                message=f"Built rev {rev} ({len(loaded.parts)} {part_word}{keepout_note}, 0 collisions)",
             )
             return BuildResult(ok=True, rev=rev, rev_dir=rev_dir, report=report)
 

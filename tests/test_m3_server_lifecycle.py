@@ -280,3 +280,94 @@ def test_m3_watch_parent_exits_cleanly_and_releases_lock(tmp_path: Path) -> None
             dummy_parent.kill()
         if server_proc.poll() is None:
             server_proc.kill()
+
+
+def test_m3_serve_streams_initial_compile_progress_without_hanging_http(tmp_path: Path) -> None:
+    """`offshape serve` must listen immediately during a slow initial build and stream stage progress."""
+    slow_model = tmp_path / "slow.py"
+    slow_model.write_text(
+        "import time\nimport build123d as bd\n"
+        "def build():\n"
+        "    time.sleep(1.8)\n"
+        "    p = bd.Box(20, 20, 10)\n"
+        "    p.label = 'block'\n"
+        "    return {'block': p}\n",
+        encoding="utf-8",
+    )
+    port = _free_port()
+    ws = Workspace.from_path(tmp_path)
+
+    server_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "offshape.cli",
+            "serve",
+            str(slow_model),
+            "--port",
+            str(port),
+            "--strict-port",
+            "--no-watch-model",
+            "--workspace",
+            str(tmp_path),
+        ],
+        cwd=str(tmp_path),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    try:
+        # HTTP listener & session.json must come up BEFORE the 1.8s compile finishes
+        sess = None
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            s = ws.read_session()
+            if s and s.get("token"):
+                try:
+                    r = httpx.get(f"http://127.0.0.1:{port}/api/health", timeout=0.4)
+                    if r.status_code in (200, 503):
+                        sess = s
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.05)
+        assert sess is not None
+
+        token = sess["token"]
+        observed_working = False
+
+        async def _watch_compile() -> None:
+            nonlocal observed_working
+            async with websockets.connect(
+                f"ws://127.0.0.1:{port}/ws/ui?token={token}",
+                origin=f"http://127.0.0.1:{port}",
+            ) as sock:
+                hello = json.loads(await asyncio.wait_for(sock.recv(), timeout=5.0))
+                assert hello["type"] == "hello"
+                if hello.get("status", {}).get("state") == "working":
+                    observed_working = True
+                    assert hello["status"].get("total_steps") == 5
+                    assert isinstance(hello["status"].get("started_at_ms"), int)
+
+                end = time.monotonic() + 15.0
+                while time.monotonic() < end:
+                    frame = json.loads(await asyncio.wait_for(sock.recv(), timeout=10.0))
+                    if frame.get("type") == "status" and frame.get("status", {}).get("state") == "working":
+                        observed_working = True
+                    if frame.get("type") == "scene" and frame.get("rev", 0) >= 1:
+                        assert frame["scene"] is not None
+                        break
+
+        asyncio.run(_watch_compile())
+        assert observed_working, "Expected live working compile status over WebSocket during slow build"
+        final_health = _wait_for_session_and_health(ws)
+        assert final_health["port"] == port
+    finally:
+        server_proc.terminate()
+        try:
+            server_proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            server_proc.kill()

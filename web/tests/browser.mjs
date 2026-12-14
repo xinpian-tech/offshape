@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -65,17 +65,21 @@ test("reviewer marks up the bracket drawing and submits the sketch", async (t) =
   const executablePath = process.env.CHROMIUM_BIN || execFileSync("which", ["chromium"], {encoding:"utf8"}).trim();
   const browser = await chromium.launch({ executablePath, args: ["--enable-unsafe-swiftshader"] });
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  const page = await context.newPage();
   page.setDefaultTimeout(15000);
   await page.coverage.startJSCoverage({ resetOnNavigation: false });
   await page.goto(new URL(url).origin);
-  assert.equal(await page.locator("#os-commit-btn").isDisabled(), true);
+  assert.equal(await page.locator("#os-copy-btn").isDisabled(), true);
   await page.locator('[data-mode="inspect"]').click();
   await page.goto("about:blank");
   const connected = page.waitForEvent("websocket");
   await page.goto(url);
   const socket = await connected;
-  await page.locator("#os-health-badge.ok").waitFor();
+  await page.locator("#os-health-badge.is-ok").waitFor();
   const idleWrites = await page.locator(".os-3d-overlay").evaluate(async (overlay) => {
     let writes = 0;
     const observer = new MutationObserver(() => writes++);
@@ -94,14 +98,17 @@ test("reviewer marks up the bracket drawing and submits the sketch", async (t) =
   await page.locator('[data-mode="pin"]').click();
   await pick(0.4, 0.5); // counterbore in the base of the example bracket
   await page.locator(".os-pin-marker").waitFor();
-  await page.locator(".os-card-input").fill("Enlarge this counterbore");
+  await page.locator(".os-card-note").first().fill("Enlarge this counterbore");
   await page.locator('[data-axis="0"]').fill("2");
+  await page.locator('[data-axis="0"]').dispatchEvent("change");
   await page.locator('[data-mode="dimension"]').click();
   await pick(0.5, 0.5);
   await pick(0.6, 0.6);
   await page.locator(".os-dim-marker").waitFor();
-  await page.getByRole("button", { name: "2D Views" }).click();
+  await page.getByRole("tab", { name: "2D Views" }).click();
   await page.locator("#view-front").waitFor();
+  await page.locator('[data-scope="front"]').click();
+  await page.locator('[data-scope="all"]').click();
   await page.locator('[data-act="zoom-in"]').click();
   await page.getByRole("button", { name: "Fit", exact: true }).click();
   await page.locator("#os-sketch-trigger").click();
@@ -121,20 +128,19 @@ test("reviewer marks up the bracket drawing and submits the sketch", async (t) =
   await page.locator('[data-act="save"]').click();
   await page.locator(".os-sketch-thumb").waitFor();
   assert.equal(await page.locator("#os-queue-count").textContent(), "3");
-  await page.getByRole("button", { name: "3D Assembly" }).click();
-  await page.locator("#os-commit-btn").click();
-  await page.waitForFunction(() => document.querySelector("#os-queue-count").textContent === "0");
-  const dir = path.join(workspace, ".offshape/commits/seq_0001");
-  const commit = JSON.parse(await readFile(path.join(dir, "commit.json")));
-  assert.equal(commit.scene_rev, 1);
-  const [pin, dimension, sketch] = commit.annotations;
-  assert.equal(pin.brep_info.is_hole, true);
-  assert.equal(pin.comment, "Enlarge this counterbore");
-  assert.deepEqual(pin.drag_delta_mm, [2, 0, 0]);
-  assert.ok(dimension.current_mm > 0);
-  assert.ok(commit.overview_file);
-  const png = await readFile(path.join(dir, commit.overview_file));
-  // Verify the red pin badge and gold dimension are in the submitted image.
+  await page.getByRole("tab", { name: "3D Assembly" }).click();
+  await page.locator("#os-copy-btn").click();
+  await page.waitForFunction(() => document.querySelector("#os-copy-btn").textContent === "Copied");
+  const copiedPrompt = await page.evaluate(() => navigator.clipboard.readText());
+  assert.match(copiedPrompt, /Enlarge this counterbore/);
+  assert.match(copiedPrompt, /Δ=\(2\.00, 0\.00, 0\.00\) mm/);
+  assert.match(copiedPrompt, /Increase the gusset thickness/);
+  const snapsRoot = path.join(workspace, ".offshape/snapshots");
+  const snapDirs = (await readdir(snapsRoot)).sort();
+  assert.ok(snapDirs.length >= 1, "Snapshot directory created");
+  const snapDir = path.join(snapsRoot, snapDirs[snapDirs.length - 1]);
+  const png = await readFile(path.join(snapDir, "overview.png"));
+  // Verify the Yosemite red pin badge (#D93025) and amber dimension (#C97A00) are in the snapshot.
   const colors = await page.evaluate(async (base64) => {
     const image = new Image();
     image.src = "data:image/png;base64," + base64;
@@ -148,15 +154,13 @@ test("reviewer marks up the bracket drawing and submits the sketch", async (t) =
     const counts = [0, 0];
     for (let i = 0; i < pixels.length; i += 4) {
       const rgb = (pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2];
-      if (rgb === 0xef4444) counts[0]++;
-      if (rgb === 0xf59e0b) counts[1]++;
+      if (rgb === 0xd93025) counts[0]++;
+      if (rgb === 0xc97a00) counts[1]++;
     }
     return counts;
   }, png.toString("base64"));
   assert.ok(colors.every((count) => count > 10), "PNG includes both annotation colors");
-  assert.equal(sketch.source_view, "2d");
-  assert.equal(sketch.comment, "Increase the gusset thickness");
-  assert.equal((await readFile(path.join(dir, sketch.sketch_file))).subarray(1,4).toString(), "PNG");
+  assert.equal((await readFile(path.join(snapDir, "sketch_01.png"))).subarray(1,4).toString(), "PNG");
   // A new build arrives while the reviewer has the page open.
   execFileSync("python", ["-m", "offshape.cli", "build", path.join(webRoot, "../examples/bracket.py"),
     "--workspace", workspace], { stdio: "ignore" });
@@ -172,11 +176,11 @@ test("reviewer marks up the bracket drawing and submits the sketch", async (t) =
   assert.ok(response.ok);
   const offlineFile = path.join(workspace, "viewer.html");
   await writeFile(offlineFile, await response.text());
-  const offline = await browser.newPage();
+  const offline = await context.newPage();
   await offline.goto(pathToFileURL(offlineFile).href);
-  await offline.locator("#os-health-badge.ok").waitFor();
-  assert.equal(await offline.locator("#os-commit-btn").textContent(), "Offline Preview");
-  assert.equal(await offline.locator("#os-commit-btn").isDisabled(), true);
+  await offline.locator("#os-health-badge.is-ok").waitFor();
+  assert.equal(await offline.locator("#os-conn-label").textContent(), "Offline");
+  assert.equal(await offline.locator("#os-copy-btn").isDisabled(), true);
   await offline.close();
   await reportCoverage(page);
 });

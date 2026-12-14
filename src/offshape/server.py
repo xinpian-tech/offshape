@@ -243,6 +243,7 @@ class BridgeState:
         watch_model: bool,
         watch_parent: int | None,
         idle_timeout_minutes: float | None,
+        initial_build_on_start: bool = False,
     ) -> None:
         self.workspace = workspace
         self.token = token
@@ -254,6 +255,7 @@ class BridgeState:
         self.idle_timeout_seconds = (
             float(idle_timeout_minutes) * 60.0 if idle_timeout_minutes is not None else None
         )
+        self.initial_build_pending = bool(initial_build_on_start)
         self.clients: set[WebSocket] = set()
         self.last_activity = time.monotonic()
         self.build_lock = asyncio.Lock()
@@ -279,16 +281,58 @@ class BridgeState:
             except Exception:
                 self.clients.discard(ws)
 
-    async def run_build_subprocess(self) -> int:
+    async def sync_workspace_broadcast(self) -> None:
+        """Check `latest.json` and `status.json` signatures and broadcast changes immediately."""
+        latest_file = self.workspace.latest_scene_file
+        if latest_file.is_file():
+            try:
+                sig = latest_file.read_text(encoding="utf-8")
+                if sig != self._last_scene_sig:
+                    self._last_scene_sig = sig
+                    self.touch()
+                    bundle = await asyncio.to_thread(_load_scene_bundle, self.workspace)
+                    await self.broadcast(bundle)
+            except Exception:
+                pass
+
+        status_file = self.workspace.status_file
+        if status_file.is_file():
+            try:
+                ssig = status_file.read_text(encoding="utf-8")
+                if ssig != self._last_status_sig:
+                    self._last_status_sig = ssig
+                    self.touch()
+                    st = json.loads(ssig)
+                    await self.broadcast({"type": "status", "status": st})
+            except Exception:
+                pass
+
+    async def run_build_subprocess(self, *, preserve_start_time: bool = False) -> int:
         """Invoke `offshape build` in a fresh subprocess so OCCT never resides in the server."""
         if self.model_path is None or not self.model_path.is_file():
             return 0
         async with self.build_lock:
             self.touch()
-            self.workspace.write_status(
-                state="working",
-                message=f"Building {self.model_path.name}…",
+            now_ms = int(time.time() * 1000)
+            prev = self.workspace.read_status() or {}
+            started_ms = (
+                int(prev["started_at_ms"])
+                if preserve_start_time and isinstance(prev.get("started_at_ms"), int)
+                else now_ms
             )
+            st = self.workspace.write_status(
+                state="working",
+                message=f"Starting CAD compiler for {self.model_path.name}…",
+                phase="starting",
+                step=0,
+                total_steps=5,
+                progress=0.05,
+                started_at_ms=started_ms,
+                model_name=self.model_path.name,
+            )
+            self._last_status_sig = self.workspace.status_file.read_text(encoding="utf-8")
+            await self.broadcast({"type": "status", "status": st})
+
             cmd, env = _build_cli_invocation(
                 "build",
                 str(self.model_path),
@@ -301,15 +345,35 @@ class BridgeState:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _out, err = await proc.communicate()
+
+            # Poll status.json every 80ms during subprocess execution so rapid build stages
+            # stream live to connected WebSocket clients without filesystem watcher lag.
+            comm_task = asyncio.create_task(proc.communicate())
+            try:
+                while not comm_task.done():
+                    done, _ = await asyncio.wait({comm_task}, timeout=0.08)
+                    await self.sync_workspace_broadcast()
+                    if done:
+                        break
+                _out, err = await comm_task
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    proc.terminate()
+                raise
+
             rc = proc.returncode or 0
             if rc != 0 and err:
                 status = self.workspace.read_status() or {}
                 if status.get("state") != "error":
+                    err_text = err.decode("utf-8", errors="replace").strip()
+                    last_line = err_text.splitlines()[-1] if err_text else "Build failed"
                     self.workspace.write_status(
                         state="error",
-                        message=err.decode("utf-8", errors="replace").strip().splitlines()[-1],
+                        message=last_line,
+                        traceback_text=err_text,
+                        model_name=self.model_path.name,
                     )
+            await self.sync_workspace_broadcast()
             return rc
 
 
@@ -347,6 +411,16 @@ def create_app(state: BridgeState) -> Starlette:
     async def health_endpoint(request: Request) -> JSONResponse:
         state.touch()
         latest = state.workspace.read_latest_scene() or {}
+        if state.initial_build_pending:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "pid": os.getpid(),
+                    "building_initial": True,
+                    "latest_rev": latest.get("rev", 0),
+                },
+                status_code=503,
+            )
         return JSONResponse(
             {
                 "ok": True,
@@ -413,19 +487,30 @@ def create_app(state: BridgeState) -> Starlette:
         try:
             session = state.workspace.read_session() or {}
             safe_session = {k: v for k, v in session.items() if k != "token"}
-            latest_bundle = _load_scene_bundle(state.workspace)
+            revs = state.workspace.list_scene_revs()
+            latest_meta = state.workspace.read_latest_scene() or {}
+            latest_rev = (
+                int(latest_meta["rev"])
+                if isinstance(latest_meta.get("rev"), int)
+                else (revs[-1] if revs else 0)
+            )
             status = state.workspace.read_status() or {
                 "state": "idle",
                 "message": "Ready",
                 "updated_at": utc_now_iso(),
             }
+            # Send lightweight hello + current compile status immediately before reading
+            # potentially huge scene.json from disk so the UI renders progress right away.
             await websocket.send_json({
                 "type": "hello",
                 "session": safe_session,
-                "revs": latest_bundle["revs"],
-                "latest_rev": latest_bundle["rev"],
+                "revs": revs,
+                "latest_rev": latest_rev,
                 "status": status,
             })
+            await asyncio.sleep(0)
+
+            latest_bundle = await asyncio.to_thread(_load_scene_bundle, state.workspace)
             await websocket.send_json(latest_bundle)
 
             while True:
@@ -443,7 +528,7 @@ def create_app(state: BridgeState) -> Starlette:
                 elif mtype == "load_rev":
                     req_rev = msg.get("rev")
                     rev_int = int(req_rev) if isinstance(req_rev, int) else None
-                    bundle = _load_scene_bundle(state.workspace, rev=rev_int)
+                    bundle = await asyncio.to_thread(_load_scene_bundle, state.workspace, rev=rev_int)
                     await websocket.send_json(bundle)
                 else:
                     await websocket.send_json({"type": "error", "message": f"Unknown message type: {mtype}"})
@@ -461,29 +546,7 @@ def create_app(state: BridgeState) -> Starlette:
             rust_timeout=250,
             stop_event=stop_event,
         ):
-            latest_file = state.workspace.latest_scene_file
-            if latest_file.is_file():
-                try:
-                    sig = latest_file.read_text(encoding="utf-8")
-                    if sig != state._last_scene_sig:
-                        state._last_scene_sig = sig
-                        state.touch()
-                        bundle = await asyncio.to_thread(_load_scene_bundle, state.workspace)
-                        await state.broadcast(bundle)
-                except Exception:
-                    pass
-
-            status_file = state.workspace.status_file
-            if status_file.is_file():
-                try:
-                    ssig = status_file.read_text(encoding="utf-8")
-                    if ssig != state._last_status_sig:
-                        state._last_status_sig = ssig
-                        state.touch()
-                        st = json.loads(ssig)
-                        await state.broadcast({"type": "status", "status": st})
-                except Exception:
-                    pass
+            await state.sync_workspace_broadcast()
 
     async def _watch_model_file(model_path: Path) -> None:
         watch_dir = model_path.parent
@@ -491,13 +554,13 @@ def create_app(state: BridgeState) -> Starlette:
         target = model_path.resolve()
         async for changes in awatch(
             watch_dir,
+            watch_filter=lambda _chg, p: Path(p).resolve() == target,
             debounce=200,
             step=50,
             rust_timeout=250,
             stop_event=stop_event,
         ):
-            touched = any(Path(path).resolve() == target for _chg, path in changes)
-            if touched and target.is_file():
+            if changes and target.is_file():
                 await state.run_build_subprocess()
 
     async def _watch_parent_watchdog(pid: int) -> None:
@@ -511,12 +574,26 @@ def create_app(state: BridgeState) -> Starlette:
 
     async def _idle_timeout_watchdog(timeout: float) -> None:
         while not stop_event.is_set():
-            if (time.monotonic() - state.last_activity) >= timeout:
+            if state.build_lock.locked():
+                state.touch()
+            elif (time.monotonic() - state.last_activity) >= timeout:
                 if state.uvicorn_server is not None:
                     state.uvicorn_server.should_exit = True
                 stop_event.set()
                 return
             await asyncio.sleep(1.0)
+
+    async def _run_initial_build() -> None:
+        try:
+            rc = await state.run_build_subprocess(preserve_start_time=True)
+            latest = state.workspace.read_latest_scene() or {}
+            rev = latest.get("rev", 0)
+            if rc == 0 and rev:
+                print(f"  Initial build:   Ready (rev {rev})", flush=True)
+            else:
+                print("  Initial build:   Completed with errors (see UI build log)", flush=True)
+        finally:
+            state.initial_build_pending = False
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -525,6 +602,8 @@ def create_app(state: BridgeState) -> Starlette:
         if state.workspace.status_file.is_file():
             state._last_status_sig = state.workspace.status_file.read_text(encoding="utf-8")
         bg_tasks.append(asyncio.create_task(_watch_offshape_dir()))
+        if state.initial_build_pending:
+            bg_tasks.append(asyncio.create_task(_run_initial_build()))
         if state.watch_model and state.model_path is not None:
             bg_tasks.append(asyncio.create_task(_watch_model_file(state.model_path)))
         if state.watch_parent is not None:
@@ -611,17 +690,20 @@ def run_serve(
             }
         )
 
-        # If model exists on disk, run clean subprocess initial build before serving
-        if resolved_model is not None and resolved_model.is_file():
-            import subprocess
-
-            cmd, env = _build_cli_invocation(
-                "build",
-                str(resolved_model),
-                "--workspace",
-                str(ws.root),
+        # Start HTTP/WebSocket server immediately so browsers can view live compile stages
+        # instead of appearing to hang while large CAD assemblies compile.
+        needs_initial_build = bool(resolved_model is not None and resolved_model.is_file())
+        if needs_initial_build and resolved_model is not None:
+            ws.write_status(
+                state="working",
+                message=f"Starting CAD compiler for {resolved_model.name}…",
+                phase="starting",
+                step=0,
+                total_steps=5,
+                progress=0.05,
+                started_at_ms=int(time.time() * 1000),
+                model_name=resolved_model.name,
             )
-            subprocess.run(cmd, env=env, check=False)
         else:
             ws.write_status(
                 state="idle",
@@ -637,11 +719,14 @@ def run_serve(
             watch_model=watch_model,
             watch_parent=watch_parent,
             idle_timeout_minutes=idle_timeout_minutes,
+            initial_build_on_start=needs_initial_build,
         )
 
         print(f"Offshape server listening on http://{host}:{bound_port}", flush=True)
         print(f"  Local UI:        {local_url}", flush=True)
         print(f"  GitHub Pages UI: {pages_url}", flush=True)
+        if needs_initial_build and resolved_model is not None:
+            print(f"  Initial build:   Compiling {resolved_model.name} in background…", flush=True)
 
         app = create_app(state)
         config = uvicorn.Config(

@@ -120,6 +120,12 @@ class Workspace:
         state: str,
         message: str,
         traceback_text: str | None = None,
+        phase: str | None = None,
+        step: int | None = None,
+        total_steps: int | None = None,
+        progress: float | None = None,
+        started_at_ms: int | None = None,
+        model_name: str | None = None,
     ) -> dict[str, Any]:
         self.ensure_dirs()
         payload: dict[str, Any] = {
@@ -129,6 +135,18 @@ class Workspace:
         }
         if traceback_text:
             payload["traceback"] = traceback_text
+        if phase is not None:
+            payload["phase"] = phase
+        if step is not None:
+            payload["step"] = step
+        if total_steps is not None:
+            payload["total_steps"] = total_steps
+        if progress is not None:
+            payload["progress"] = round(float(progress), 3)
+        if started_at_ms is not None:
+            payload["started_at_ms"] = int(started_at_ms)
+        if model_name is not None:
+            payload["model_name"] = model_name
         atomic_write_json(self.status_file, payload)
         return payload
 
