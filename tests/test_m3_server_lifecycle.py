@@ -77,8 +77,8 @@ def _wait_for_session_and_health(ws: Workspace, timeout: float = 15.0) -> dict:
     raise TimeoutError("Timed out waiting for offshape serve to become healthy")
 
 
-def test_m3_serve_security_commit_wait_and_hot_reload(tmp_path: Path) -> None:
-    """Verify Origin/Token rejection, initial sync, Pin+Dimension+Sketch commit -> wait wakeup, and watch-model."""
+def test_m3_serve_security_snapshots_and_hot_reload(tmp_path: Path) -> None:
+    """Verify Origin/Token rejection, initial sync, snapshot saving, and --watch-model hot reload."""
     model = tmp_path / "model.py"
     model.write_text(SIMPLE_MODEL, encoding="utf-8")
     port = _free_port()
@@ -150,27 +150,29 @@ def test_m3_serve_security_commit_wait_and_hot_reload(tmp_path: Path) -> None:
         )
         assert dup_proc.returncode != 0
 
-        # Start `offshape wait --after 0` in background to verify instant wakeup on WS commit
-        wait_proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "offshape.cli",
-                "wait",
-                "--after",
-                "0",
-                "--timeout",
-                "10",
-                "--workspace",
-                str(tmp_path),
-            ],
-            cwd=str(tmp_path),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        # Save overview + sketch snapshots via authenticated POST /api/snapshots
+        unauth = httpx.post(
+            f"http://127.0.0.1:{port}/api/snapshots",
+            json={"overview_png_base64": _make_sample_png_data_uri((30, 120, 220))},
+            timeout=3.0,
         )
+        assert unauth.status_code == 401
+
+        snap_resp = httpx.post(
+            f"http://127.0.0.1:{port}/api/snapshots?token={token}",
+            headers={"Origin": "https://offshape.github.io"},
+            json={
+                "overview_png_base64": _make_sample_png_data_uri((30, 120, 220)),
+                "sketches": [
+                    {"id": 3, "png_base64": _make_sample_png_data_uri((220, 40, 40))},
+                ],
+            },
+            timeout=5.0,
+        )
+        assert snap_resp.status_code == 200
+        snap_body = snap_resp.json()
+        assert Path(snap_body["overview_path"]).read_bytes().startswith(b"\x89PNG")
+        assert Path(snap_body["sketch_paths"]["3"]).read_bytes().startswith(b"\x89PNG")
 
         async def _ws_scenario() -> None:
             # 1a. Reject invalid token
@@ -205,51 +207,6 @@ def test_m3_serve_security_commit_wait_and_hot_reload(tmp_path: Path) -> None:
                 assert "<svg" in scene_msg["views_svg"]
                 assert len(scene_msg["topology"]) > 0
 
-                # Send a multi-modal commit (Pin + Dimension + Sketch 2D + overview PNG)
-                commit_msg = {
-                    "type": "commit",
-                    "scene_rev": 1,
-                    "global_prompt": "Enlarge plate to 65x35x14 and open hole to Ø8",
-                    "overview_png_base64": _make_sample_png_data_uri((30, 120, 220)),
-                    "annotations": [
-                        {
-                            "id": 1,
-                            "type": "pin",
-                            "entity_id": "plate:Face_6",
-                            "pick_xyz_mm": [0.0, 0.0, 6.0],
-                            "brep_info": {"surface_type": "CYLINDER", "diameter_mm": 6.0},
-                            "comment": "Change hole to Ø8.0 mm",
-                        },
-                        {
-                            "id": 2,
-                            "type": "dimension",
-                            "entity_a": "plate:Face_0",
-                            "entity_b": "plate:Face_1",
-                            "current_mm": 50.0,
-                            "comment": "Increase width to 65 mm",
-                        },
-                        {
-                            "id": 3,
-                            "type": "sketch",
-                            "comment": "Add chamfer around perimeter",
-                            "sketch_png_base64": _make_sample_png_data_uri((220, 40, 40)),
-                        },
-                    ],
-                }
-                await sock.send(json.dumps(commit_msg))
-
-                # Receive commit_ack (possibly interleaved with status broadcast)
-                ack = None
-                for _ in range(4):
-                    frame = json.loads(await asyncio.wait_for(sock.recv(), timeout=5.0))
-                    if frame["type"] == "commit_ack":
-                        ack = frame
-                        break
-                assert ack is not None
-                assert ack["seq"] == 1
-                assert "overview.png" in ack["saved_files"]
-                assert "sketch_01.png" in ack["saved_files"]
-
                 # 3. Verify --watch-model auto-rebuilds when model.py is edited and pushes rev 2
                 model.write_text(UPDATED_MODEL, encoding="utf-8")
                 pushed_rev2 = None
@@ -263,21 +220,7 @@ def test_m3_serve_security_commit_wait_and_hot_reload(tmp_path: Path) -> None:
                 assert pushed_rev2["rev"] == 2
                 assert pushed_rev2["report"]["valid"] is True
 
-        try:
-            asyncio.run(_ws_scenario())
-            wait_stdout, wait_stderr = wait_proc.communicate(timeout=5.0)
-            assert wait_proc.returncode == 0, f"wait failed: {wait_stderr}"
-            waited_commit = json.loads(wait_stdout)
-            assert waited_commit["seq"] == 1
-            assert len(waited_commit["annotations"]) == 3
-            assert waited_commit["overview_file"] == "overview.png"
-
-            seq1 = ws.commit_dir(1)
-            assert (seq1 / "overview.png").read_bytes().startswith(b"\x89PNG")
-            assert (seq1 / "sketch_01.png").read_bytes().startswith(b"\x89PNG")
-        finally:
-            if wait_proc.poll() is None:
-                wait_proc.kill()
+        asyncio.run(_ws_scenario())
     finally:
         server_proc.terminate()
         try:

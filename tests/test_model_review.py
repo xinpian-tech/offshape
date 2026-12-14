@@ -71,10 +71,10 @@ def test_failed_edit_preserves_published_revision(tmp_path):
     previous = build_model(model, ws)
     assert previous.ok
     model.write_text("def build(): return {}")
-    result = build_model(model, ws, commit_seq=3)
+    result = build_model(model, ws)
     assert not result.ok and message in result.error
     assert ws.read_latest_scene()["rev"] == previous.rev
-    assert ws.read_status()["seq"] == 3
+    assert ws.read_status()["state"] == "error"
     assert message in ws.read_status()["traceback"]
 
 
@@ -134,8 +134,6 @@ def test_single_format_exports_keep_part_names_and_omit_reference(tmp_path):
 @pytest.mark.parametrize(("command", "code", "message"), [
     (["build"], 2, "No model path specified"),
     (["export"], 2, "Model path not found"),
-    (["wait", "--after", "0", "--timeout", "0"], 124, "Timed out"),
-    (["progress", "Trying", "--state", "building"], 2, "working, idle, error"),
 ])
 def test_cli_guides_user_in_an_empty_workspace(tmp_path, command, code, message):
     result = CliRunner().invoke(app, [*command, "--workspace", str(tmp_path)])

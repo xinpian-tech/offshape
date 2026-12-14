@@ -1,4 +1,4 @@
-"""Offshape CLI entrypoints (`build`, `export`, `onboard`, `wait`, `progress`, `serve`)."""
+"""Offshape CLI entrypoints (`build`, `export`, `serve`)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from typing import Annotated, Optional
 import typer
 
 from . import __version__
-from .queue_wait import wait_for_commit
 from .workspace import Workspace
 
 ALL_FORMATS = ("step", "stl", "3mf", "dxf", "pdf", "html")
@@ -152,99 +151,6 @@ def cmd_export(
             typer.echo(f"[{fmt}] {p}")
 
 
-@app.command("onboard")
-def cmd_onboard(
-    workspace_dir: WorkspaceOption = None,
-) -> None:
-    """Print current session state and standard Agent workflow SOP (offline, zero network)."""
-    ws = Workspace.from_path(workspace_dir)
-    session = ws.read_session() or {}
-    latest = ws.read_latest_scene() or {}
-    current_seq = ws.latest_commit_seq()
-
-    model_path = session.get("model_path") or str(ws.resolve_model_path() or "model.py")
-    scene_rev = latest.get("rev", 0)
-    port = session.get("port")
-    token = session.get("token")
-    local_url = f"http://127.0.0.1:{port}/#token={token}" if port and token else "(serve not running)"
-    gh_url = session.get("github_pages_url", "")
-
-    lines = [
-        "=== Offshape Agent Session ===",
-        f"workspace:      {ws.root}",
-        f"model_path:     {model_path}",
-        f"scene_rev:      {scene_rev}",
-        f"commit_seq:     {current_seq}",
-        f"local_ui_url:   {local_url}",
-    ]
-    if gh_url:
-        lines.append(f"pages_ui_url:   {gh_url}")
-    lines.extend(
-        [
-            "",
-            "=== Agent Loop SOP ===",
-            f"1. Run `offshape wait --after {current_seq}` to block until the user submits annotations.",
-            "2. After receiving commit.json, run `offshape progress \"Updating model based on annotations...\"`.",
-            "3. Inspect overview.png / sketch_NN.png and exact B-Rep `annotations` data, then edit model_path.",
-            f"4. Run `offshape build {model_path}` and verify `valid == true` and `total_collision_mm3 == 0.0`.",
-            "5. If build fails or reports collisions, fix model_path and re-run `offshape build` until green.",
-            "6. Loop back to `offshape wait --after <resolved_seq>` for the next user review round.",
-        ]
-    )
-    typer.echo("\n".join(lines))
-
-
-@app.command("wait")
-def cmd_wait(
-    after: int = typer.Option(
-        ...,
-        "--after",
-        help="Wait for the next commit with sequence number strictly greater than this value.",
-    ),
-    timeout: Optional[float] = typer.Option(
-        None,
-        "--timeout",
-        help="Optional timeout in seconds (exits with code 124 on timeout).",
-    ),
-    workspace_dir: WorkspaceOption = None,
-) -> None:
-    """Zero-polling blocking wait for the next user commit in `.offshape/commits/`."""
-    ws = Workspace.from_path(workspace_dir)
-    found = wait_for_commit(ws, after=after, timeout=timeout)
-    if found is None:
-        typer.echo(f"Timed out waiting for commit after seq {after}.", err=True)
-        raise typer.Exit(code=124)
-
-    seq, data = found
-    # Ensure seq and commit_dir paths are always clear for the agent
-    enriched = {
-        **data,
-        "seq": data.get("seq", seq),
-        "commit_dir": str(ws.commit_dir(seq)),
-    }
-    typer.echo(json.dumps(enriched, ensure_ascii=False, indent=2))
-
-
-@app.command("progress")
-def cmd_progress(
-    message: str = typer.Argument(..., help="Progress banner message shown in the Web UI."),
-    state: str = typer.Option(
-        "working",
-        "--state",
-        "-s",
-        help="Status state: working, idle, or error.",
-    ),
-    workspace_dir: WorkspaceOption = None,
-) -> None:
-    """Atomically update `.offshape/status.json` for real-time Web UI progress display."""
-    if state not in ("working", "idle", "error"):
-        typer.echo("Error: --state must be one of: working, idle, error", err=True)
-        raise typer.Exit(code=2)
-    ws = Workspace.from_path(workspace_dir)
-    payload = ws.write_status(state=state, message=message)
-    typer.echo(json.dumps(payload, ensure_ascii=False))
-
-
 @app.command("serve")
 def cmd_serve(
     model_path: Optional[Path] = typer.Argument(
@@ -265,7 +171,7 @@ def cmd_serve(
     ),
     workspace_dir: WorkspaceOption = None,
 ) -> None:
-    """Start the lightweight Offshape local bridge server (HTTP static + WebSocket /ws/ui)."""
+    """Start the lightweight Offshape local preview server (HTTP static + WebSocket /ws/ui)."""
     from .server import run_serve
 
     run_serve(

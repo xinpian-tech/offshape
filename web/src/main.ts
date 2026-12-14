@@ -4,16 +4,22 @@ import "./styles.css";
 import { computeAnalyticDistance, formatTopologySummary } from "./geometryMath.js";
 import { SketchOverlay } from "./sketchLayer.js";
 import type {
-  AgentStatus,
   AnnotationItem,
   DimensionAnnotation,
   PinAnnotation,
   SceneBundle,
+  ServerStatus,
   SketchAnnotation,
+  Vec3,
 } from "./types.js";
 import { CadViewport3D, type PickEvent } from "./viewer3d.js";
 import { Views2DPanel } from "./views2d.js";
-import { BridgeClient, parseHashConnection, type ConnectionState } from "./wsClient.js";
+import {
+  BridgeClient,
+  parseHashConnection,
+  type ConnectionState,
+  type SavedSnapshots,
+} from "./wsClient.js";
 
 type ToolMode = "inspect" | "pin" | "dimension";
 type LayoutMode = "3d" | "2d" | "split";
@@ -27,6 +33,35 @@ const ICON_SKETCH = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" 
 const ICON_SHARE = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.3M5.3 4.8L8 2.2l2.7 2.6"/><path d="M3.5 7.8v4.7h9V7.8"/></svg>`;
 const ICON_CLOSE = `<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6"/></svg>`;
 
+function fmtVec3(v: Vec3): string {
+  return `(${v[0].toFixed(2)}, ${v[1].toFixed(2)}, ${v[2].toFixed(2)})`;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to textarea fallback
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+
 class OffshapeApp {
   private client: BridgeClient | null = null;
   private viewer3d!: CadViewport3D;
@@ -37,6 +72,7 @@ class OffshapeApp {
   private layout: LayoutMode = "3d";
   private isOffline = false;
   private connState: ConnectionState = "offline";
+  private sessionModelPath = "";
   private currentBundle: SceneBundle = {
     rev: 0,
     revs: [],
@@ -45,12 +81,12 @@ class OffshapeApp {
     views_svg: "",
     report: null,
   };
-  private status: AgentStatus = { state: "idle", seq: 0, message: "Ready" };
+  private status: ServerStatus = { state: "idle", message: "Ready" };
   private annotations: AnnotationItem[] = [];
   private selectedAnnId: number | null = null;
   private nextAnnId = 1;
   private pendingDimFirstPick: PickEvent | null = null;
-  private waitingForAgent = false;
+  private copyFeedbackTimer: number | null = null;
 
   // DOM refs
   private connDot!: HTMLElement;
@@ -64,7 +100,7 @@ class OffshapeApp {
   private queueCountEl!: HTMLElement;
   private queueListEl!: HTMLElement;
   private globalPromptEl!: HTMLTextAreaElement;
-  private commitBtn!: HTMLButtonElement;
+  private copyBtn!: HTMLButtonElement;
   private reviewStatusEl!: HTMLElement;
   private exportHtmlBtn!: HTMLButtonElement;
 
@@ -114,7 +150,7 @@ class OffshapeApp {
               ${ICON_SHARE}<span>Export HTML</span>
             </button>
 
-            <span class="os-status-chip" title="Local bridge connection status">
+            <span class="os-status-chip" title="Local server connection status">
               <span class="os-dot" id="os-conn-dot"></span>
               <span id="os-conn-label">Connecting…</span>
             </span>
@@ -148,8 +184,8 @@ class OffshapeApp {
               <label class="os-field-label" for="os-global-prompt">Review notes:</label>
               <textarea id="os-global-prompt" class="os-textarea os-global-prompt" placeholder="Describe a new part or summarize changes for the annotations above…"></textarea>
               <div class="os-review-footer">
-                <span class="os-review-status" id="os-review-status">Ready to send</span>
-                <button type="button" class="os-btn os-btn-primary" id="os-commit-btn">Send Review</button>
+                <span class="os-review-status" id="os-review-status">Copies prompt for any AI</span>
+                <button type="button" class="os-btn os-btn-primary" id="os-copy-btn">Copy Prompt</button>
               </div>
             </div>
           </aside>
@@ -168,7 +204,7 @@ class OffshapeApp {
     this.queueCountEl = root.querySelector("#os-queue-count")!;
     this.queueListEl = root.querySelector("#os-queue-list")!;
     this.globalPromptEl = root.querySelector("#os-global-prompt")!;
-    this.commitBtn = root.querySelector("#os-commit-btn")!;
+    this.copyBtn = root.querySelector("#os-copy-btn")!;
     this.reviewStatusEl = root.querySelector("#os-review-status")!;
     this.exportHtmlBtn = root.querySelector("#os-export-html")!;
 
@@ -232,8 +268,8 @@ class OffshapeApp {
       this.viewer3d.setAnnotations(this.annotations);
     });
 
-    this.globalPromptEl.addEventListener("input", () => this.updateCommitButton());
-    this.commitBtn.addEventListener("click", () => void this.submitCommit());
+    this.globalPromptEl.addEventListener("input", () => this.updateCopyButton());
+    this.copyBtn.addEventListener("click", () => void this.copyReviewPrompt());
     this.exportHtmlBtn.addEventListener("click", () => this.exportSingleFileHtml());
 
     window.addEventListener("keydown", (ev) => {
@@ -250,7 +286,7 @@ class OffshapeApp {
       const data = window.__OFFSHAPE_OFFLINE_DATA__;
       this.isOffline = true;
       this.connState = "offline";
-      this.status = { state: "idle", seq: 0, message: "Offline Preview" };
+      this.status = { state: "idle", message: "Offline Preview" };
       this.updateTopStatus();
       this.applySceneBundle({
         rev: data.rev || 1,
@@ -260,25 +296,20 @@ class OffshapeApp {
         views_svg: data.views_svg || "",
         report: data.report,
       });
-      this.commitBtn.disabled = true;
-      this.commitBtn.textContent = "Offline Preview";
-      this.reviewStatusEl.textContent = "Read-only archive";
+      this.reviewStatusEl.textContent = "Copies text prompt (offline)";
+      this.updateCopyButton();
       return;
     }
 
-    // 2. Live bridge via URL #hash (local or GitHub Pages)
+    // 2. Live preview bridge via URL #hash (local or GitHub Pages)
     const conn = parseHashConnection();
     if (!conn) {
       this.isOffline = true;
       this.connState = "offline";
-      this.status = {
-        state: "idle",
-        seq: 0,
-        message: "Static Viewer",
-      };
+      this.status = { state: "idle", message: "Static Viewer" };
       this.updateTopStatus();
-      this.updateCommitButton();
-      this.reviewStatusEl.textContent = "Start local server to send reviews";
+      this.updateCopyButton();
+      this.reviewStatusEl.textContent = "Copies text prompt";
       return;
     }
 
@@ -286,45 +317,23 @@ class OffshapeApp {
       onConnectionChange: (st) => {
         this.connState = st;
         this.updateTopStatus();
-        this.updateCommitButton();
       },
       onHello: (info) => {
+        if (info.model_path) this.sessionModelPath = info.model_path;
         if (info.status) this.status = info.status;
         this.updateTopStatus();
       },
       onScene: (bundle) => {
         const preserveCam = this.currentBundle.rev > 0 && bundle.rev !== this.currentBundle.rev;
-        this.waitingForAgent = false;
         this.applySceneBundle(bundle, preserveCam);
         this.updateTopStatus();
-        this.updateCommitButton();
       },
       onStatus: (st) => {
         this.status = st;
-        if (st.state === "idle") {
-          this.waitingForAgent = false;
-        }
         this.updateTopStatus();
-        this.updateCommitButton();
-      },
-      onCommitAck: (ack) => {
-        this.annotations = [];
-        this.selectedAnnId = null;
-        this.pendingDimFirstPick = null;
-        this.globalPromptEl.value = "";
-        this.waitingForAgent = true;
-        this.status = {
-          state: "working",
-          seq: ack.seq,
-          message: `Review #${ack.seq} sent — waiting for updates…`,
-        };
-        this.renderQueue();
-        this.viewer3d.setAnnotations(this.annotations);
-        this.updateTopStatus();
-        this.updateCommitButton();
       },
       onError: (msg) => {
-        this.status = { state: "error", seq: this.status.seq, message: msg };
+        this.status = { state: "error", message: msg };
         this.updateTopStatus();
       },
     });
@@ -338,7 +347,7 @@ class OffshapeApp {
 
     const modelName = bundle.report?.model_name || "Untitled";
     this.modelLabel.textContent = modelName;
-    this.modelLabel.title = modelName;
+    this.modelLabel.title = bundle.report?.model_path || modelName;
 
     const revs = bundle.revs.length > 0 ? bundle.revs : bundle.rev > 0 ? [bundle.rev] : [0];
     this.revSelect.innerHTML = revs
@@ -366,27 +375,22 @@ class OffshapeApp {
       return;
     }
     if (this.connState === "connected") {
-      if (this.status.state === "working" || this.waitingForAgent) {
+      if (this.status.state === "working") {
         this.connDot.className = "os-dot working";
-        this.connLabel.textContent = this.status.message || "Updating model…";
-        this.reviewStatusEl.textContent = this.status.message || "Updating model…";
+        this.connLabel.textContent = this.status.message || "Building…";
       } else if (this.status.state === "error") {
         this.connDot.className = "os-dot error";
         this.connLabel.textContent = this.status.message || "Build failed";
-        this.reviewStatusEl.textContent = this.status.message || "Build failed";
       } else {
         this.connDot.className = "os-dot connected";
         this.connLabel.textContent = this.status.message || "Connected";
-        this.reviewStatusEl.textContent = "Ready to send";
       }
     } else if (this.connState === "connecting") {
       this.connDot.className = "os-dot working";
       this.connLabel.textContent = "Connecting…";
-      this.reviewStatusEl.textContent = "Connecting to local server…";
     } else {
       this.connDot.className = "os-dot error";
       this.connLabel.textContent = "Disconnected";
-      this.reviewStatusEl.textContent = "Reconnecting…";
     }
   }
 
@@ -491,7 +495,7 @@ class OffshapeApp {
 
   private renderQueue(): void {
     this.queueCountEl.textContent = String(this.annotations.length);
-    this.updateCommitButton();
+    this.updateCopyButton();
 
     if (this.annotations.length === 0) {
       this.queueListEl.innerHTML = `<div class="os-queue-empty">No annotations yet.<br/>Use <strong>Pin</strong>, <strong>Measure</strong>, or <strong>Sketch…</strong> in the toolbar, or write review notes below.</div>`;
@@ -590,46 +594,142 @@ class OffshapeApp {
     }
   }
 
-  private updateCommitButton(): void {
+  private updateCopyButton(): void {
     const count = this.annotations.length;
     const hasPrompt = this.globalPromptEl.value.trim().length > 0;
-    if (this.isOffline) {
-      this.commitBtn.disabled = true;
-      return;
-    }
-    this.commitBtn.textContent = this.waitingForAgent
-      ? "Waiting…"
-      : count > 0
-        ? `Send Review (${count})`
-        : "Send Review";
-    this.commitBtn.disabled =
-      this.connState !== "connected" || (count === 0 && !hasPrompt);
+    this.copyBtn.textContent = count > 0 ? `Copy Prompt (${count})` : "Copy Prompt";
+    this.copyBtn.disabled = count === 0 && !hasPrompt;
   }
 
-  private async submitCommit(): Promise<void> {
-    if (!this.client) return;
-    this.commitBtn.disabled = true;
-    this.commitBtn.textContent = "Sending…";
+  private formatReviewPrompt(snapshots: SavedSnapshots | null): string {
+    const modelPath =
+      this.currentBundle.report?.model_path ||
+      this.sessionModelPath ||
+      this.currentBundle.report?.model_name ||
+      "model.py";
+    const rev = this.currentBundle.rev;
+    const report = this.currentBundle.report;
+    const notes = this.globalPromptEl.value.trim();
 
-    const overviewPng = await this.viewer3d.captureOverviewPng();
-    const ok = this.client.send({
-      type: "commit",
-      scene_rev: this.currentBundle.rev,
-      global_prompt: this.globalPromptEl.value.trim(),
-      overview_png_base64: overviewPng,
-      camera: this.viewer3d.getCameraSnapshot(),
-      annotations: this.annotations,
-    });
+    const lines: string[] = [];
+    lines.push("## Offshape CAD Review Request");
+    lines.push(`- **Model:** \`${modelPath}\`${rev > 0 ? ` (Rev ${rev})` : " (new model)"}`);
 
-    if (!ok) {
-      this.status = {
-        state: "error",
-        seq: this.status.seq,
-        message: "Local server is not connected",
-      };
-      this.updateTopStatus();
-      this.updateCommitButton();
+    if (report) {
+      const partList = report.parts.map((p) => p.name).join(", ");
+      const statusStr = report.valid
+        ? `Valid (${report.parts.length} parts, 0 collisions)`
+        : `Invalid (total collision: ${report.total_collision_mm3.toFixed(4)} mm³)`;
+      lines.push(`- **Build Status:** ${statusStr}`);
+      if (partList) lines.push(`- **Parts:** ${partList}`);
+      if (report.collisions.length > 0) {
+        const cols = report.collisions
+          .map((c) => `${c.part_a} ↔ ${c.part_b}: ${c.volume_mm3.toFixed(4)} mm³`)
+          .join("; ");
+        lines.push(`- **Collisions:** ${cols}`);
+      }
     }
+
+    if (snapshots?.overview_path) {
+      lines.push(`- **Annotated 3D Overview:** \`${snapshots.overview_path}\``);
+    }
+
+    if (notes) {
+      lines.push("");
+      lines.push("### Review Notes");
+      lines.push(notes);
+    }
+
+    if (this.annotations.length > 0) {
+      lines.push("");
+      lines.push("### Annotations");
+      for (const item of this.annotations) {
+        if (item.type === "pin") {
+          const summary = formatTopologySummary(item.brep_info);
+          const delta = item.drag_delta_mm;
+          const hasDelta = delta && delta.some((v) => Math.abs(v) > 1e-4);
+          lines.push(`- **#${item.id} Pin** on \`${item.entity_id}\` (${summary})`);
+          lines.push(`  - Pick point: ${fmtVec3(item.pick_xyz_mm)} mm`);
+          if (hasDelta && delta) {
+            lines.push(`  - Requested offset: Δ=${fmtVec3(delta)} mm`);
+          }
+          if (item.comment.trim()) {
+            lines.push(`  - Request: ${item.comment.trim()}`);
+          }
+        } else if (item.type === "dimension") {
+          lines.push(
+            `- **#${item.id} Measure** \`${item.entity_a}\` ↔ \`${item.entity_b}\`: **${item.current_mm.toFixed(2)} mm** (${item.method})`
+          );
+          lines.push(
+            `  - Points: A=${fmtVec3(item.point_a_mm)} mm, B=${fmtVec3(item.point_b_mm)} mm`
+          );
+          if (item.comment.trim()) {
+            lines.push(`  - Request: ${item.comment.trim()}`);
+          }
+        } else {
+          const sketchPath = snapshots?.sketch_paths?.[String(item.id)];
+          lines.push(`- **#${item.id} Sketch** (${item.source_view.toUpperCase()} view)`);
+          if (sketchPath) {
+            lines.push(`  - Image: \`${sketchPath}\``);
+          }
+          if (item.comment.trim()) {
+            lines.push(`  - Request: ${item.comment.trim()}`);
+          }
+        }
+      }
+    }
+
+    lines.push("");
+    lines.push("### Verification");
+    lines.push(
+      `Please edit \`${modelPath}\` (using \`build123d\`) to address the request above, then run \`offshape build ${modelPath}\` and verify \`valid == true\` with \`0.0 mm³\` collisions.`
+    );
+    return lines.join("\n");
+  }
+
+  private async copyReviewPrompt(): Promise<void> {
+    this.copyBtn.disabled = true;
+    this.copyBtn.textContent = "Copying…";
+
+    let saved: SavedSnapshots | null = null;
+    if (this.client && !this.isOffline && this.connState === "connected") {
+      const has3d = this.currentBundle.scene !== null;
+      const sketches = this.annotations
+        .filter((a): a is SketchAnnotation => a.type === "sketch")
+        .map((a) => ({ id: a.id, png_base64: a.sketch_png_base64 }));
+      const overviewPng = has3d ? await this.viewer3d.captureOverviewPng() : null;
+      if (overviewPng || sketches.length > 0) {
+        try {
+          saved = await this.client.saveSnapshots({
+            overview_png_base64: overviewPng,
+            sketches,
+          });
+        } catch {
+          saved = null;
+        }
+      }
+    }
+
+    const promptText = this.formatReviewPrompt(saved);
+    const copied = await copyTextToClipboard(promptText);
+
+    if (this.copyFeedbackTimer !== null) {
+      window.clearTimeout(this.copyFeedbackTimer);
+    }
+
+    if (copied) {
+      this.reviewStatusEl.textContent = saved?.snapshot_dir
+        ? "Prompt copied (snapshots saved)"
+        : "Prompt copied to clipboard";
+      this.copyBtn.textContent = "Copied";
+    } else {
+      this.reviewStatusEl.textContent = "Clipboard access blocked";
+    }
+
+    this.copyFeedbackTimer = window.setTimeout(() => {
+      this.copyFeedbackTimer = null;
+      this.updateCopyButton();
+    }, 1800);
   }
 
   private exportSingleFileHtml(): void {

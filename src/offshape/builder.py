@@ -28,14 +28,11 @@ class BuildResult:
 def build_model(
     model_path: str | Path,
     workspace: Workspace | None = None,
-    *,
-    commit_seq: int | None = None,
 ) -> BuildResult:
     """Execute full `offshape build` pipeline and atomically publish a new `.offshape/scene/rev_NNNN`."""
     mpath = Path(model_path).resolve()
     ws = workspace or Workspace.from_path(mpath.parent)
     ws.ensure_dirs()
-    seq = commit_seq if commit_seq is not None else ws.latest_commit_seq()
 
     try:
         loaded = load_model(mpath)
@@ -50,7 +47,6 @@ def build_model(
         report = {
             **analysis.report,
             "rev": rev,
-            "commit_seq": seq,
             "model_path": str(mpath),
             "model_name": mpath.name,
             "updated_at": utc_now_iso(),
@@ -66,7 +62,6 @@ def build_model(
             ws.latest_scene_file,
             {
                 "rev": rev,
-                "commit_seq": seq,
                 "model_path": str(mpath),
                 "model_name": mpath.name,
                 "valid": report["valid"],
@@ -78,7 +73,6 @@ def build_model(
         if report["valid"]:
             ws.write_status(
                 state="idle",
-                seq=seq,
                 message=f"Built rev {rev} ({len(loaded.parts)} parts, 0 collisions)",
             )
             return BuildResult(ok=True, rev=rev, rev_dir=rev_dir, report=report)
@@ -98,14 +92,13 @@ def build_model(
                 f"collisions detected ({report['total_collision_mm3']:.4f} mm³): {col_desc}"
             )
         err_msg = "; ".join(reasons) or "Validation failed"
-        ws.write_status(state="error", seq=seq, message=f"Build rev {rev} failed: {err_msg}")
+        ws.write_status(state="error", message=f"Build rev {rev} failed: {err_msg}")
         return BuildResult(ok=False, rev=rev, rev_dir=rev_dir, report=report, error=err_msg)
 
     except Exception as exc:
         tb = traceback.format_exc()
         ws.write_status(
             state="error",
-            seq=seq,
             message=f"Build exception: {exc}",
             traceback_text=tb,
         )

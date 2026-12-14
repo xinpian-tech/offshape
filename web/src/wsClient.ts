@@ -1,4 +1,4 @@
-import type { AgentStatus, SceneBundle } from "./types.js";
+import type { SceneBundle, ServerStatus } from "./types.js";
 
 export interface ConnectionParams {
   wsUrl: string;
@@ -8,18 +8,22 @@ export interface ConnectionParams {
 
 export type ConnectionState = "offline" | "connecting" | "connected" | "disconnected";
 
+export interface SavedSnapshots {
+  snapshot_dir: string;
+  overview_path: string | null;
+  sketch_paths: Record<string, string>;
+}
+
 export interface BridgeCallbacks {
   onConnectionChange: (state: ConnectionState) => void;
   onHello: (info: {
     revs: number[];
     latest_rev: number;
-    latest_commit_seq: number;
-    status: AgentStatus;
+    status: ServerStatus;
     model_path?: string;
   }) => void;
   onScene: (bundle: SceneBundle) => void;
-  onStatus: (status: AgentStatus) => void;
-  onCommitAck: (ack: { seq: number; commit_dir: string; saved_files: string[] }) => void;
+  onStatus: (status: ServerStatus) => void;
   onError: (msg: string) => void;
 }
 
@@ -83,7 +87,6 @@ export class BridgeClient {
             this.cb.onHello({
               revs: msg.revs || [],
               latest_rev: msg.latest_rev || 0,
-              latest_commit_seq: msg.latest_commit_seq || 0,
               status: msg.status,
               model_path: msg.session?.model_path,
             });
@@ -100,13 +103,6 @@ export class BridgeClient {
             break;
           case "status":
             if (msg.status) this.cb.onStatus(msg.status);
-            break;
-          case "commit_ack":
-            this.cb.onCommitAck({
-              seq: msg.seq,
-              commit_dir: msg.commit_dir,
-              saved_files: msg.saved_files || [],
-            });
             break;
           case "error":
             this.cb.onError(msg.message || "Unknown server error");
@@ -152,6 +148,22 @@ export class BridgeClient {
 
   requestRev(rev: number): void {
     this.send({ type: "load_rev", rev });
+  }
+
+  async saveSnapshots(payload: {
+    overview_png_base64?: string | null;
+    sketches?: Array<{ id: number; png_base64: string }>;
+  }): Promise<SavedSnapshots | null> {
+    const url = `${this.params.httpBase}/api/snapshots?token=${encodeURIComponent(this.params.token)}`;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      return null;
+    }
+    return (await resp.json()) as SavedSnapshots;
   }
 
   exportHtmlUrl(rev?: number): string {

@@ -1,4 +1,4 @@
-"""Atomic `.offshape/` workspace file queue and lock management."""
+"""Atomic `.offshape/` workspace storage and lock management."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SEQ_DIR_RE = re.compile(r"^seq_(\d{4,})$")
 REV_DIR_RE = re.compile(r"^rev_(\d{4,})$")
 
 
@@ -59,7 +58,7 @@ def read_json(path: Path) -> dict[str, Any] | None:
 
 @dataclass(frozen=True)
 class Workspace:
-    """Represents a project directory and its `.offshape/` IPC queue."""
+    """Represents a project directory and its `.offshape/` scene & snapshot store."""
 
     root: Path
 
@@ -95,18 +94,15 @@ class Workspace:
         return self.scene_dir / "latest.json"
 
     @property
-    def commits_dir(self) -> Path:
-        return self.dir / "commits"
+    def snapshots_dir(self) -> Path:
+        return self.dir / "snapshots"
 
     def ensure_dirs(self) -> None:
         self.scene_dir.mkdir(parents=True, exist_ok=True)
-        self.commits_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
 
     def rev_dir(self, rev: int) -> Path:
         return self.scene_dir / f"rev_{rev:04d}"
-
-    def commit_dir(self, seq: int) -> Path:
-        return self.commits_dir / f"seq_{seq:04d}"
 
     def read_session(self) -> dict[str, Any] | None:
         return read_json(self.session_file)
@@ -123,15 +119,11 @@ class Workspace:
         *,
         state: str,
         message: str,
-        seq: int | None = None,
         traceback_text: str | None = None,
     ) -> dict[str, Any]:
         self.ensure_dirs()
-        if seq is None:
-            seq = self.latest_commit_seq()
         payload: dict[str, Any] = {
             "state": state,
-            "seq": seq,
             "message": message,
             "updated_at": utc_now_iso(),
         }
@@ -148,7 +140,7 @@ class Workspace:
 
     @staticmethod
     def _published_ids(
-        directory: Path, pattern: re.Pattern, marker: str, *, after: int = -1, newest_first: bool = False,
+        directory: Path, pattern: re.Pattern, marker: str, *, newest_first: bool = False,
     ) -> Iterator[int]:
         try:
             entries = os.scandir(directory)
@@ -158,11 +150,9 @@ class Workspace:
         with entries:
             for entry in entries:
                 match = pattern.fullmatch(entry.name)
-                if match and (number := int(match[1])) > after and entry.is_dir():
-                    candidates.append((number, entry.path))
+                if match and entry.is_dir():
+                    candidates.append((int(match[1]), entry.path))
 
-        # Latest-only callers stop at the first published directory. An
-        # interrupted write can leave a newer directory without its marker.
         for number, path in sorted(candidates, reverse=newest_first):
             if os.path.isfile(os.path.join(path, marker)):
                 yield number
@@ -172,19 +162,6 @@ class Workspace:
         latest_rev = int(latest.get("rev", 0)) if latest else 0
         published = self._published_ids(self.scene_dir, REV_DIR_RE, "report.json", newest_first=True)
         return max(latest_rev, next(published, 0)) + 1
-
-    def list_commit_seqs(self, *, after: int = -1) -> list[int]:
-        return list(self._published_ids(self.commits_dir, SEQ_DIR_RE, "commit.json", after=after))
-
-    def latest_commit_seq(self) -> int:
-        published = self._published_ids(self.commits_dir, SEQ_DIR_RE, "commit.json", newest_first=True)
-        return next(published, 0)
-
-    def next_commit_seq(self) -> int:
-        return self.latest_commit_seq() + 1
-
-    def read_commit(self, seq: int) -> dict[str, Any] | None:
-        return read_json(self.commit_dir(seq) / "commit.json")
 
     def resolve_model_path(self, explicit_path: str | Path | None = None) -> Path | None:
         if explicit_path is not None:

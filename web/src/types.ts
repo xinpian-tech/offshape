@@ -55,7 +55,6 @@ export interface BuildReport {
   valid: boolean;
   geometry_valid?: boolean;
   rev?: number;
-  commit_seq?: number;
   model_name?: string;
   model_path?: string;
   parts: PartReport[];
@@ -88,9 +87,8 @@ export interface SceneBundle {
   report: BuildReport | null;
 }
 
-export interface AgentStatus {
+export interface ServerStatus {
   state: "idle" | "working" | "error";
-  seq: number;
   message: string;
   updated_at?: string;
   traceback?: string;

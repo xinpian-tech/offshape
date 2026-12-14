@@ -1,4 +1,4 @@
-"""Lightweight Offshape bridge server: static web host + authenticated WebSocket + file-queue watchers.
+"""Lightweight Offshape preview server: static web host, live hot-reload WebSocket & snapshot saver.
 
 Intentionally avoids importing OpenCASCADE / build123d so the resident server stays ~35MB
 and all CAD rebuilds happen in isolated `offshape build` subprocesses.
@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import fnmatch
 import hmac
 import json
@@ -32,7 +33,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from watchfiles import awatch
 
 from .offline import find_static_dir, inline_static_bundle
-from .workspace import Workspace, atomic_write_bytes, atomic_write_json, utc_now_iso
+from .workspace import Workspace, atomic_write_bytes, utc_now_iso
 
 DEFAULT_ALLOWED_ORIGIN_PATTERNS = (
     "http://127.0.0.1",
@@ -124,7 +125,6 @@ def _is_pid_alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        # Process exists, owned by another user
         return True
 
 
@@ -168,77 +168,38 @@ def _load_scene_bundle(ws: Workspace, rev: int | None = None) -> dict[str, Any]:
     }
 
 
-def _persist_commit(ws: Workspace, msg: dict[str, Any]) -> dict[str, Any]:
-    """Atomically write a user commit (overview.png, sketch_NN.png, commit.json) to `.offshape/commits/`."""
+def _save_snapshots(ws: Workspace, payload: dict[str, Any]) -> dict[str, Any]:
+    """Atomically save overview and sketch PNGs to `.offshape/snapshots/snap_<ts>/`."""
     ws.ensure_dirs()
-    seq = ws.next_commit_seq()
-    seq_dir = ws.commit_dir(seq)
-    seq_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    snap_dir = ws.snapshots_dir / f"snap_{stamp}"
+    snap_dir.mkdir(parents=True, exist_ok=True)
 
-    saved_files: list[str] = []
-
-    overview_b64 = msg.get("overview_png_base64")
-    overview_file: str | None = None
+    overview_path: str | None = None
+    overview_b64 = payload.get("overview_png_base64")
     if isinstance(overview_b64, str) and overview_b64.strip():
-        overview_bytes = _decode_base64_image(overview_b64)
-        overview_path = seq_dir / "overview.png"
-        atomic_write_bytes(overview_path, overview_bytes)
-        overview_file = "overview.png"
-        saved_files.append(overview_file)
+        out = snap_dir / "overview.png"
+        atomic_write_bytes(out, _decode_base64_image(overview_b64))
+        overview_path = str(out)
 
-    annotations_in = msg.get("annotations") or []
-    annotations_out: list[dict[str, Any]] = []
-    sketch_counter = 0
+    sketch_paths: dict[str, str] = {}
+    sketches = payload.get("sketches")
+    if isinstance(sketches, list):
+        for idx, item in enumerate(sketches, start=1):
+            if not isinstance(item, dict):
+                continue
+            b64 = item.get("png_base64")
+            if not isinstance(b64, str) or not b64.strip():
+                continue
+            ann_id = str(item.get("id", idx))
+            out = snap_dir / f"sketch_{idx:02d}.png"
+            atomic_write_bytes(out, _decode_base64_image(b64))
+            sketch_paths[ann_id] = str(out)
 
-    for idx, raw_ann in enumerate(annotations_in, start=1):
-        ann = dict(raw_ann)
-        ann.setdefault("id", idx)
-        # Support embedded sketch PNG directly on sketch annotations
-        sketch_b64 = ann.pop("sketch_png_base64", None) or ann.pop("png_base64", None)
-        if isinstance(sketch_b64, str) and sketch_b64.strip():
-            sketch_counter += 1
-            fname = f"sketch_{sketch_counter:02d}.png"
-            atomic_write_bytes(seq_dir / fname, _decode_base64_image(sketch_b64))
-            ann["sketch_file"] = fname
-            saved_files.append(fname)
-        annotations_out.append(ann)
-
-    # Also support separate `sketches` array if provided by client
-    for sk in msg.get("sketches") or []:
-        b64 = sk.get("png_base64") or sk.get("data_url")
-        if isinstance(b64, str) and b64.strip():
-            sketch_counter += 1
-            fname = f"sketch_{sketch_counter:02d}.png"
-            atomic_write_bytes(seq_dir / fname, _decode_base64_image(b64))
-            saved_files.append(fname)
-
-    latest = ws.read_latest_scene() or {}
-    scene_rev = msg.get("scene_rev", latest.get("rev", 0))
-
-    commit_record = {
-        "seq": seq,
-        "scene_rev": scene_rev,
-        "created_at": utc_now_iso(),
-        "global_prompt": str(msg.get("global_prompt") or "").strip(),
-        "annotations": annotations_out,
-        "overview_file": overview_file,
-        "saved_files": saved_files,
-        "camera": msg.get("camera"),
-    }
-
-    # Write commit.json LAST via atomic rename so `offshape wait` sees all PNGs already on disk
-    atomic_write_json(seq_dir / "commit.json", commit_record)
-    saved_files.append("commit.json")
-
-    ws.write_status(
-        state="working",
-        seq=seq,
-        message=f"Commit #{seq} submitted — waiting for Agent response...",
-    )
     return {
-        "seq": seq,
-        "commit_dir": str(seq_dir),
-        "saved_files": saved_files,
+        "snapshot_dir": str(snap_dir),
+        "overview_path": overview_path,
+        "sketch_paths": sketch_paths,
     }
 
 
@@ -264,12 +225,12 @@ class _LNACORSMiddleware(BaseHTTPMiddleware):
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers["Vary"] = "Origin"
             resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-            resp.headers["Access-Control-Allow-Headers"] = "*"
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return resp
 
 
 class BridgeState:
-    """Shared runtime state for the lightweight bridge server."""
+    """In-memory runtime state for the lightweight preview server."""
 
     def __init__(
         self,
@@ -291,7 +252,7 @@ class BridgeState:
         self.watch_model = watch_model
         self.watch_parent = watch_parent
         self.idle_timeout_seconds = (
-            idle_timeout_minutes * 60.0 if idle_timeout_minutes is not None else None
+            float(idle_timeout_minutes) * 60.0 if idle_timeout_minutes is not None else None
         )
         self.clients: set[WebSocket] = set()
         self.last_activity = time.monotonic()
@@ -303,18 +264,18 @@ class BridgeState:
     def touch(self) -> None:
         self.last_activity = time.monotonic()
 
-    def verify_token(self, candidate: str | None) -> bool:
-        if not candidate:
+    def verify_token(self, provided: str | None) -> bool:
+        if not provided:
             return False
-        return hmac.compare_digest(candidate, self.token)
+        return hmac.compare_digest(provided, self.token)
 
     async def broadcast(self, message: dict[str, Any]) -> None:
         if not self.clients:
             return
-        text = json.dumps(message, ensure_ascii=False)
+        raw = json.dumps(message, ensure_ascii=False)
         for ws in list(self.clients):
             try:
-                await ws.send_text(text)
+                await ws.send_text(raw)
             except Exception:
                 self.clients.discard(ws)
 
@@ -326,7 +287,7 @@ class BridgeState:
             self.touch()
             self.workspace.write_status(
                 state="working",
-                message=f"Building {self.model_path.name}...",
+                message=f"Building {self.model_path.name}…",
             )
             cmd, env = _build_cli_invocation(
                 "build",
@@ -391,7 +352,6 @@ def create_app(state: BridgeState) -> Starlette:
                 "ok": True,
                 "pid": os.getpid(),
                 "latest_rev": latest.get("rev", 0),
-                "latest_commit_seq": state.workspace.latest_commit_seq(),
             }
         )
 
@@ -407,6 +367,20 @@ def create_app(state: BridgeState) -> Starlette:
             html,
             headers={"Content-Disposition": 'attachment; filename="offshape-viewer.html"'},
         )
+
+    async def snapshots_endpoint(request: Request) -> Response:
+        token = request.query_params.get("token")
+        if not state.verify_token(token):
+            return PlainTextResponse("Unauthorized", status_code=401)
+        state.touch()
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+            saved = await asyncio.to_thread(_save_snapshots, state.workspace, body)
+            return JSONResponse(saved)
+        except Exception as exc:
+            return JSONResponse({"error": f"Snapshot save failed: {exc}"}, status_code=400)
 
     async def ws_ui_endpoint(websocket: WebSocket) -> None:
         origin = websocket.headers.get("origin")
@@ -442,7 +416,6 @@ def create_app(state: BridgeState) -> Starlette:
             latest_bundle = _load_scene_bundle(state.workspace)
             status = state.workspace.read_status() or {
                 "state": "idle",
-                "seq": state.workspace.latest_commit_seq(),
                 "message": "Ready",
                 "updated_at": utc_now_iso(),
             }
@@ -451,7 +424,6 @@ def create_app(state: BridgeState) -> Starlette:
                 "session": safe_session,
                 "revs": latest_bundle["revs"],
                 "latest_rev": latest_bundle["rev"],
-                "latest_commit_seq": state.workspace.latest_commit_seq(),
                 "status": status,
             })
             await websocket.send_json(latest_bundle)
@@ -473,15 +445,6 @@ def create_app(state: BridgeState) -> Starlette:
                     rev_int = int(req_rev) if isinstance(req_rev, int) else None
                     bundle = _load_scene_bundle(state.workspace, rev=rev_int)
                     await websocket.send_json(bundle)
-                elif mtype == "commit":
-                    try:
-                        ack = await asyncio.to_thread(_persist_commit, state.workspace, msg)
-                        await websocket.send_json({"type": "commit_ack", **ack})
-                        status_now = state.workspace.read_status()
-                        if status_now:
-                            await state.broadcast({"type": "status", "status": status_now})
-                    except Exception as exc:
-                        await websocket.send_json({"type": "error", "message": f"Commit failed: {exc}"})
                 else:
                     await websocket.send_json({"type": "error", "message": f"Unknown message type: {mtype}"})
         except WebSocketDisconnect:
@@ -490,45 +453,44 @@ def create_app(state: BridgeState) -> Starlette:
             state.clients.discard(websocket)
 
     async def _watch_offshape_dir() -> None:
-        ws = state.workspace
-        ws.ensure_dirs()
+        state.workspace.ensure_dirs()
         async for _changes in awatch(
-            ws.dir,
+            state.workspace.dir,
             debounce=50,
-            step=50,
-            rust_timeout=200,
+            step=25,
+            rust_timeout=250,
             stop_event=stop_event,
         ):
-            # Check latest.json updates
-            if ws.latest_scene_file.is_file():
+            latest_file = state.workspace.latest_scene_file
+            if latest_file.is_file():
                 try:
-                    raw_latest = ws.latest_scene_file.read_text(encoding="utf-8")
-                    if raw_latest != state._last_scene_sig:
-                        state._last_scene_sig = raw_latest
+                    sig = latest_file.read_text(encoding="utf-8")
+                    if sig != state._last_scene_sig:
+                        state._last_scene_sig = sig
                         state.touch()
-                        if state.clients:
-                            await state.broadcast(_load_scene_bundle(ws))
+                        bundle = await asyncio.to_thread(_load_scene_bundle, state.workspace)
+                        await state.broadcast(bundle)
                 except Exception:
                     pass
 
-            # Check status.json updates
-            if ws.status_file.is_file():
+            status_file = state.workspace.status_file
+            if status_file.is_file():
                 try:
-                    raw_status = ws.status_file.read_text(encoding="utf-8")
-                    if raw_status != state._last_status_sig:
-                        state._last_status_sig = raw_status
+                    ssig = status_file.read_text(encoding="utf-8")
+                    if ssig != state._last_status_sig:
+                        state._last_status_sig = ssig
                         state.touch()
-                        await state.broadcast({"type": "status", "status": json.loads(raw_status)})
+                        st = json.loads(ssig)
+                        await state.broadcast({"type": "status", "status": st})
                 except Exception:
                     pass
 
-    async def _watch_model_file(model: Path) -> None:
-        target = model.resolve()
-        parent = target.parent
-        parent.mkdir(parents=True, exist_ok=True)
+    async def _watch_model_file(model_path: Path) -> None:
+        watch_dir = model_path.parent
+        watch_dir.mkdir(parents=True, exist_ok=True)
+        target = model_path.resolve()
         async for changes in awatch(
-            parent,
-            recursive=False,
+            watch_dir,
             debounce=200,
             step=50,
             rust_timeout=250,
@@ -581,6 +543,7 @@ def create_app(state: BridgeState) -> Starlette:
     routes: list[Any] = [
         Route("/api/health", health_endpoint, methods=["GET"]),
         Route("/api/export/html", export_html_endpoint, methods=["GET"]),
+        Route("/api/snapshots", snapshots_endpoint, methods=["POST"]),
         WebSocketRoute("/ws/ui", ws_ui_endpoint),
     ]
 
@@ -662,8 +625,7 @@ def run_serve(
         else:
             ws.write_status(
                 state="idle",
-                seq=ws.latest_commit_seq(),
-                message="Bootstrap mode (no model.py yet) — describe your part in Global Prompt",
+                message="No model.py yet — copy a prompt to your AI assistant to create one",
             )
 
         state = BridgeState(
@@ -680,7 +642,6 @@ def run_serve(
         print(f"Offshape server listening on http://{host}:{bound_port}", flush=True)
         print(f"  Local UI:        {local_url}", flush=True)
         print(f"  GitHub Pages UI: {pages_url}", flush=True)
-        print("  Agent connect:   Run `offshape onboard` in your AI Agent", flush=True)
 
         app = create_app(state)
         config = uvicorn.Config(

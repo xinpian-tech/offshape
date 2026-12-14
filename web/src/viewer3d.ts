@@ -132,7 +132,7 @@ export class CadViewport3D {
     this.emptyBanner.innerHTML = `
       <div class="os-empty-card">
         <h3>No Model Loaded</h3>
-        <p>Describe the mechanical part you want to design in <strong>Review notes</strong> on the right and click <strong>Send Review</strong>, or run <code>offshape build model.py</code>.</p>
+        <p>Describe the mechanical part you want to design in <strong>Review notes</strong> on the right and click <strong>Copy Prompt</strong> to paste into your AI assistant, or run <code>offshape build model.py</code>.</p>
       </div>
     `;
     this.hostEl.appendChild(this.emptyBanner);
