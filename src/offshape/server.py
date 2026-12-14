@@ -61,6 +61,37 @@ def is_origin_allowed(origin: str | None, extra_patterns: list[str] | tuple[str,
     return False
 
 
+def _build_cli_invocation(*args: str) -> tuple[list[str], dict[str, str]]:
+    """Build a reliable subprocess command & env for re-invoking `offshape` CLI.
+
+    In Nix `buildPythonApplication` wrappers, `sys.executable` is the bare Python
+    interpreter without package paths because dependencies are injected into
+    `sys.path` inside `.offshape-wrapped`. Re-invoking the wrapper (`sys.argv[0]`)
+    when available—and propagating `sys.path` via `PYTHONPATH` as a fallback—works
+    reliably across Nix packages, `nix develop`, virtualenvs, and `python -m`.
+    """
+    env = os.environ.copy()
+    argv0 = Path(sys.argv[0]) if sys.argv and sys.argv[0] else None
+    if (
+        argv0 is not None
+        and argv0.is_file()
+        and os.access(argv0, os.X_OK)
+        and "offshape" in argv0.name.lower()
+    ):
+        return [str(argv0), *args], env
+
+    existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    merged: list[str] = []
+    seen: set[str] = set()
+    for p in [*sys.path, *existing]:
+        if p and p not in seen:
+            seen.add(p)
+            merged.append(p)
+    if merged:
+        env["PYTHONPATH"] = os.pathsep.join(merged)
+    return [sys.executable, "-m", "offshape.cli", *args], env
+
+
 def _decode_base64_image(raw: str) -> bytes:
     """Decode raw base64 or `data:image/png;base64,...` data URI."""
     payload = raw.strip()
@@ -295,19 +326,28 @@ class BridgeState:
                 state="working",
                 message=f"Building {self.model_path.name}...",
             )
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "offshape.cli",
+            cmd, env = _build_cli_invocation(
                 "build",
                 str(self.model_path),
                 "--workspace",
                 str(self.workspace.root),
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            await proc.communicate()
-            return proc.returncode or 0
+            _out, err = await proc.communicate()
+            rc = proc.returncode or 0
+            if rc != 0 and err:
+                status = self.workspace.read_status() or {}
+                if status.get("state") != "error":
+                    self.workspace.write_status(
+                        state="error",
+                        message=err.decode("utf-8", errors="replace").strip().splitlines()[-1],
+                    )
+            return rc
 
 
 def _build_offline_html_from_rev(state: BridgeState, rev: int | None) -> str:
@@ -610,18 +650,13 @@ def run_serve(
         if resolved_model is not None and resolved_model.is_file():
             import subprocess
 
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "offshape.cli",
-                    "build",
-                    str(resolved_model),
-                    "--workspace",
-                    str(ws.root),
-                ],
-                check=False,
+            cmd, env = _build_cli_invocation(
+                "build",
+                str(resolved_model),
+                "--workspace",
+                str(ws.root),
             )
+            subprocess.run(cmd, env=env, check=False)
         else:
             ws.write_status(
                 state="idle",

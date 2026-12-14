@@ -118,9 +118,11 @@ def test_m4_bracket_build_export_and_serve_static(tmp_path: Path, pkg_out: Path)
     # Must have inlined the built three-cad-viewer JS bundle (> 1 MB)
     assert len(viewer_html) > 1_000_000, f"Expected full inlined offline viewer HTML, got {len(viewer_html)} bytes"
 
-    # 3. Serve the built static UI from packaged `offshape serve`
+    # 3. Serve from a completely fresh workspace (verifying Nix-wrapped subprocess initial build works)
+    fresh_ws_dir = tmp_path / "fresh_serve_ws"
+    fresh_ws_dir.mkdir()
     port = _free_port()
-    ws = Workspace.from_path(tmp_path)
+    ws = Workspace.from_path(fresh_ws_dir)
     srv = subprocess.Popen(
         [
             str(offshape_bin),
@@ -131,9 +133,9 @@ def test_m4_bracket_build_export_and_serve_static(tmp_path: Path, pkg_out: Path)
             "--strict-port",
             "--no-watch-model",
             "--workspace",
-            str(tmp_path),
+            str(fresh_ws_dir),
         ],
-        cwd=str(tmp_path),
+        cwd=str(fresh_ws_dir),
         env=clean_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -142,7 +144,7 @@ def test_m4_bracket_build_export_and_serve_static(tmp_path: Path, pkg_out: Path)
         errors="replace",
     )
     try:
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + 25.0
         sess = None
         while time.monotonic() < deadline:
             s = ws.read_session()
@@ -156,6 +158,12 @@ def test_m4_bracket_build_export_and_serve_static(tmp_path: Path, pkg_out: Path)
                     pass
             time.sleep(0.15)
         assert sess is not None, "Packaged offshape serve did not start in time"
+
+        # Initial subprocess build inside `offshape serve` must have published rev_0001
+        latest = ws.read_latest_scene()
+        assert latest is not None and latest.get("rev", 0) >= 1, (
+            f"Expected initial subprocess build to publish rev >= 1, got: {latest}"
+        )
 
         idx = httpx.get(f"http://127.0.0.1:{port}/", timeout=2.0)
         assert idx.status_code == 200
