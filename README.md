@@ -16,10 +16,7 @@ Lightweight local **AI-CAD collaborative workbench** powered by OpenCASCADE (`bu
 ### Install or Run with Nix
 
 ```bash
-# Install to your Nix profile
-nix profile install github:xinpian-tech/offshape
-
-# Or run directly without installing
+# run directly without installing
 nix run github:xinpian-tech/offshape -- --help
 
 # Local development & full test suite
