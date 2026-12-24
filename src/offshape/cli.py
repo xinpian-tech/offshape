@@ -1,4 +1,4 @@
-"""Offshape CLI entrypoints (`build`, `export`, `serve`)."""
+"""Offshape CLI entrypoints (`build`, `export`, `serve`, `fetch`)."""
 
 from __future__ import annotations
 
@@ -19,11 +19,23 @@ WorkspaceOption = Annotated[
     typer.Option("--workspace", "-w", help="Workspace directory containing .offshape/ (defaults to CWD)."),
 ]
 
+SocketOption = Annotated[
+    Path | None,
+    typer.Option("--socket", help="Explicit Unix socket path (defaults to .offshape/session.json)."),
+]
+
 app = typer.Typer(
     name="offshape",
     help="Lightweight local AI-CAD collaborative workbench (OpenCASCADE / build123d).",
     no_args_is_help=True,
 )
+
+fetch_app = typer.Typer(
+    name="fetch",
+    help="Interact with the running `offshape serve` instance over its local Unix domain socket.",
+    no_args_is_help=True,
+)
+app.add_typer(fetch_app, name="fetch")
 
 
 def _version_callback(value: bool) -> None:
@@ -64,6 +76,11 @@ def cmd_build(
         "--json",
         help="Print full build report as JSON to stdout.",
     ),
+    if_changed: bool = typer.Option(
+        False,
+        "--if-changed",
+        help="Skip rebuilding when source files match the latest published revision digest.",
+    ),
 ) -> None:
     """Run build123d model in a clean process, validate B-Rep & collisions, and publish scene."""
     from .builder import build_model
@@ -77,7 +94,7 @@ def cmd_build(
         )
         raise typer.Exit(code=2)
 
-    result = build_model(resolved, workspace=ws)
+    result = build_model(resolved, workspace=ws, skip_if_unchanged=if_changed)
 
     if json_output:
         typer.echo(json.dumps(result.report, ensure_ascii=False, indent=2))
@@ -164,11 +181,6 @@ def cmd_serve(
     watch_parent: Optional[int] = typer.Option(None, "--watch-parent", help="Exit cleanly if this parent PID dies."),
     idle_timeout: Optional[float] = typer.Option(None, "--idle-timeout", help="Optional idle timeout in minutes."),
     allow_origin: list[str] = typer.Option([], "--allow-origin", help="Additional allowed Origin patterns."),
-    github_pages_url: str = typer.Option(
-        "https://offshape.github.io/offshape/",
-        "--github-pages-url",
-        help="Base GitHub Pages static viewer URL printed at startup.",
-    ),
     workspace_dir: WorkspaceOption = None,
 ) -> None:
     """Start the lightweight Offshape local preview server (HTTP static + WebSocket /ws/ui)."""
@@ -183,9 +195,232 @@ def cmd_serve(
         watch_parent=watch_parent,
         idle_timeout_minutes=idle_timeout,
         allow_origins=allow_origin,
-        github_pages_url=github_pages_url,
         workspace_dir=workspace_dir,
     )
+
+
+def _invoke_fetch(
+    cmd: str,
+    args: dict[str, object],
+    *,
+    workspace_dir: Path | None,
+    socket_path: Path | None,
+    timeout: float | None = 180.0,
+) -> dict[str, object]:
+    from .ipc import IPCCommandError, IPCConnectionError, send_ipc_request
+
+    ws = Workspace.from_path(workspace_dir)
+    try:
+        return send_ipc_request(ws, cmd, args, socket_path=socket_path, timeout=timeout)
+    except IPCConnectionError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2)
+    except IPCCommandError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+
+def _parse_id_list(raw_values: list[str]) -> list[int]:
+    ids: list[int] = []
+    for raw in raw_values:
+        for part in raw.split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            try:
+                ids.append(int(tok))
+            except ValueError as exc:
+                raise typer.BadParameter(f"Invalid annotation ID: {tok!r}") from exc
+    return ids
+
+
+@fetch_app.command("state")
+def cmd_fetch_state(
+    rev: Optional[int] = typer.Option(None, "--rev", help="Optional scene revision to inspect."),
+    workspace_dir: WorkspaceOption = None,
+    socket_path: SocketOption = None,
+) -> None:
+    """Get current model path, latest revision, build status, collisions, and pending annotation count."""
+    args: dict[str, object] = {}
+    if rev is not None:
+        args["rev"] = rev
+    data = _invoke_fetch("state", args, workspace_dir=workspace_dir, socket_path=socket_path)
+    typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@fetch_app.command("annotations")
+def cmd_fetch_annotations(
+    overview: bool = typer.Option(
+        True,
+        "--overview/--no-overview",
+        help="Request a live annotated 3D overview PNG from the connected browser.",
+    ),
+    snapshots: bool = typer.Option(
+        True,
+        "--snapshots/--no-snapshots",
+        help="Save overview and sketch PNGs under .offshape/snapshots/.",
+    ),
+    wait: bool = typer.Option(
+        False,
+        "--wait",
+        help="Block without polling until a new annotation update arrives from the browser.",
+    ),
+    after_version: Optional[int] = typer.Option(
+        None,
+        "--after-version",
+        help="Block until annotation version exceeds this integer (implies waiting).",
+    ),
+    timeout: Optional[float] = typer.Option(
+        None,
+        "--timeout",
+        help="Optional timeout in seconds when waiting for new annotations.",
+    ),
+    fmt: str = typer.Option(
+        "json",
+        "--format",
+        "-f",
+        help="Output format: `json` or `md`.",
+    ),
+    workspace_dir: WorkspaceOption = None,
+    socket_path: SocketOption = None,
+) -> None:
+    """Pull pending human review annotations (pins, measures, sketches, notes) and snapshot paths."""
+    from .ipc import format_annotations_markdown
+
+    args: dict[str, object] = {
+        "capture_overview": overview,
+        "save_snapshots": snapshots,
+        "wait": wait,
+    }
+    if after_version is not None:
+        args["after_version"] = after_version
+    if timeout is not None:
+        args["timeout"] = timeout
+
+    sock_timeout = (timeout + 10.0) if timeout is not None else (None if (wait or after_version is not None) else 30.0)
+    data = _invoke_fetch(
+        "annotations",
+        args,
+        workspace_dir=workspace_dir,
+        socket_path=socket_path,
+        timeout=sock_timeout,
+    )
+    if fmt.strip().lower() == "md":
+        typer.echo(format_annotations_markdown(data))
+    else:
+        typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@fetch_app.command("resolve")
+def cmd_fetch_resolve(
+    ids: list[str] = typer.Option(
+        [],
+        "--ids",
+        "--id",
+        help="Annotation IDs to resolve (comma-separated or repeated, e.g. --ids 1,2).",
+    ),
+    clear_all: bool = typer.Option(
+        False,
+        "--all",
+        help="Resolve and clear all active annotations.",
+    ),
+    clear_prompt: bool = typer.Option(
+        True,
+        "--clear-prompt/--keep-prompt",
+        help="Clear the global review notes box when no annotations remain.",
+    ),
+    expected_version: Optional[int] = typer.Option(
+        None,
+        "--expected-version",
+        help="Guard `--all` against clearing newly added human annotations.",
+    ),
+    summary: str = typer.Option(
+        "",
+        "--summary",
+        "-s",
+        help="Short summary shown in the browser UI after clearing.",
+    ),
+    workspace_dir: WorkspaceOption = None,
+    socket_path: SocketOption = None,
+) -> None:
+    """Resolve and clear addressed annotations from the server and live browser UI."""
+    parsed_ids = _parse_id_list(ids)
+    args: dict[str, object] = {
+        "all": clear_all,
+        "clear_prompt": clear_prompt,
+        "summary": summary,
+    }
+    if parsed_ids:
+        args["ids"] = parsed_ids
+    if expected_version is not None:
+        args["expected_version"] = expected_version
+    data = _invoke_fetch("resolve", args, workspace_dir=workspace_dir, socket_path=socket_path)
+    typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@fetch_app.command("topology")
+def cmd_fetch_topology(
+    part: Optional[str] = typer.Option(None, "--part", help="Filter by exact part name."),
+    kind: Optional[str] = typer.Option(None, "--kind", help="Filter by kind (`face` or `edge`)."),
+    surface: Optional[str] = typer.Option(None, "--surface", help="Filter faces by surface type (e.g. CYLINDER, PLANE)."),
+    holes: Optional[bool] = typer.Option(None, "--holes/--non-holes", help="Filter cylindrical faces by hole flag."),
+    rev: Optional[int] = typer.Option(None, "--rev", help="Optional scene revision (defaults to latest)."),
+    limit: int = typer.Option(200, "--limit", help="Maximum number of topology entries to return."),
+    workspace_dir: WorkspaceOption = None,
+    socket_path: SocketOption = None,
+) -> None:
+    """Query parsed OpenCASCADE B-Rep face and edge topology entries."""
+    args: dict[str, object] = {"limit": limit}
+    if part is not None:
+        args["part"] = part
+    if kind is not None:
+        args["kind"] = kind
+    if surface is not None:
+        args["surface_type"] = surface
+    if holes is not None:
+        args["is_hole"] = holes
+    if rev is not None:
+        args["rev"] = rev
+    data = _invoke_fetch("topology", args, workspace_dir=workspace_dir, socket_path=socket_path)
+    typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@fetch_app.command("build")
+def cmd_fetch_build(
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Force a rebuild even if source files match the latest revision digest.",
+    ),
+    workspace_dir: WorkspaceOption = None,
+    socket_path: SocketOption = None,
+) -> None:
+    """Trigger or await a deduplicated CAD build through the running `offshape serve` instance."""
+    data = _invoke_fetch("build", {"force": force}, workspace_dir=workspace_dir, socket_path=socket_path)
+    typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+    if not data.get("ok"):
+        raise typer.Exit(code=1)
+
+
+@fetch_app.command("status")
+def cmd_fetch_status(
+    message: str = typer.Argument(..., help="Status message to display in the browser UI."),
+    state: str = typer.Option(
+        "working",
+        "--state",
+        help="Status state: `working`, `idle`, or `error`.",
+    ),
+    workspace_dir: WorkspaceOption = None,
+    socket_path: SocketOption = None,
+) -> None:
+    """Update the live status banner in the connected Offshape browser UI."""
+    data = _invoke_fetch(
+        "status",
+        {"message": message, "state": state},
+        workspace_dir=workspace_dir,
+        socket_path=socket_path,
+    )
+    typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

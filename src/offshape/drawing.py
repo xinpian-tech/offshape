@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Any, Iterable
 from xml.sax.saxutils import escape
 
 import build123d as bd
+from build123d.topology.one_d import TOLERANCE, _drop_subset_edges, _merge_edges
 from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepLib import BRepLib
 from OCP.GCPnts import GCPnts_UniformDeflection
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+from OCP.HLRAlgo import HLRAlgo_Projector
+from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
+from OCP.TopAbs import TopAbs_EDGE
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS
 
 
 # View direction and up vectors in model coordinates.
@@ -142,6 +150,102 @@ def _dimension_line_svg(
     return "\n".join(parts)
 
 
+def _edge_quant_key(
+    bd_edge: bd.Edge,
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None:
+    """Return a quantized symmetric endpoint/midpoint key for O(N) projected-edge deduplication."""
+    try:
+        curve = BRepAdaptor_Curve(bd_edge.wrapped)
+        t0 = curve.FirstParameter()
+        t1 = curve.LastParameter()
+        p0 = curve.Value(t0)
+        pm = curve.Value(0.5 * (t0 + t1))
+        p1 = curve.Value(t1)
+    except Exception:
+        return None
+    if (
+        abs(p0.X() - p1.X()) < 1e-3
+        and abs(p0.Y() - p1.Y()) < 1e-3
+        and abs(p0.X() - pm.X()) < 1e-3
+        and abs(p0.Y() - pm.Y()) < 1e-3
+    ):
+        return None
+    k0 = (round(float(p0.X()), 2), round(float(p0.Y()), 2))
+    km = (round(float(pm.X()), 2), round(float(pm.Y()), 2))
+    k1 = (round(float(p1.X()), 2), round(float(p1.Y()), 2))
+    return (k0, km, k1) if k0 <= k1 else (k1, km, k0)
+
+
+def _extract_ocp_edges(compounds: tuple[Any, ...]) -> list[Any]:
+    """Extract OCCT TopoDS_Edge objects from HLR result compounds and build 3D curves."""
+    edges: list[Any] = []
+    for comp in compounds:
+        if comp.IsNull():
+            continue
+        explorer = TopExp_Explorer(comp, TopAbs_EDGE)
+        while explorer.More():
+            edge = TopoDS.Edge(explorer.Current())
+            BRepLib.BuildCurves3d_s(edge, TOLERANCE)
+            edges.append(edge)
+            explorer.Next()
+    return edges
+
+
+def _dedup_edges_fast(edges: list[bd.Edge], seen_keys: set[Any] | None = None) -> list[bd.Edge]:
+    keys = seen_keys if seen_keys is not None else set()
+    kept: list[bd.Edge] = []
+    for edge in edges:
+        k = _edge_quant_key(edge)
+        if k is not None and k not in keys:
+            keys.add(k)
+            kept.append(edge)
+    return kept
+
+
+def _project_hlr_view(
+    assembly: bd.Compound,
+    direction: tuple[float, float, float],
+    up: tuple[float, float, float],
+) -> tuple[bd.ShapeList, bd.ShapeList]:
+    """Project an assembly along a true orthographic direction using OCCT HLRBRep_Algo."""
+    if assembly.is_empty:
+        return (bd.ShapeList(), bd.ShapeList())
+
+    hlr = HLRBRep_Algo()
+    hlr.Add(assembly.wrapped)
+    ax2 = gp_Ax2(
+        gp_Pnt(0.0, 0.0, 0.0),
+        gp_Dir(float(direction[0]), float(direction[1]), float(direction[2])),
+    )
+    ax2.SetYDirection(gp_Dir(float(up[0]), float(up[1]), float(up[2])))
+    hlr.Projector(HLRAlgo_Projector(ax2))
+    hlr.Update()
+    hlr.Hide()
+    hlr_shapes = HLRBRep_HLRToShape(hlr)
+
+    vis_ocp = _extract_ocp_edges(
+        (hlr_shapes.VCompound(), hlr_shapes.Rg1LineVCompound(), hlr_shapes.OutLineVCompound())
+    )
+    hid_ocp = _extract_ocp_edges(
+        (hlr_shapes.HCompound(), hlr_shapes.OutLineHCompound(), hlr_shapes.Rg1LineHCompound())
+    )
+
+    vis_analytic = [bd.Edge(e).to_analytic() for e in vis_ocp]
+    if len(vis_analytic) <= 1200:
+        visible = _merge_edges(_drop_subset_edges(vis_analytic, None, TOLERANCE), TOLERANCE)
+    else:
+        visible = _dedup_edges_fast(vis_analytic)
+
+    if len(hid_ocp) <= 800:
+        hid_analytic = [bd.Edge(e).to_analytic() for e in hid_ocp]
+        hidden = _merge_edges(_drop_subset_edges(hid_analytic, visible, TOLERANCE), TOLERANCE)
+    else:
+        seen_keys = {k for k in (_edge_quant_key(e) for e in visible) if k is not None}
+        hidden = _dedup_edges_fast([bd.Edge(e) for e in hid_ocp], seen_keys=seen_keys)
+
+    return (bd.ShapeList(visible), bd.ShapeList(hidden))
+
+
 class DrawingViews:
     """Share exact visible and hidden edges between vector exports of one model."""
 
@@ -149,7 +253,7 @@ class DrawingViews:
         assembly = bd.Compound(children=list(parts.values()))
         self.bounds = assembly.bounding_box()
         self.projections = {
-            name: assembly.drawing_view(direction, up=up)
+            name: _project_hlr_view(assembly, direction, up)
             for name, (_, direction, up) in _VIEWS.items()
             if include_iso or name != "iso"
         }

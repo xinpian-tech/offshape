@@ -7,7 +7,7 @@ Lightweight local **AI-CAD collaborative workbench** powered by OpenCASCADE (`bu
 - **100% Pure-Source Nix Build**: OpenCASCADE 8.0.1, `OCP` (`novtk`), `py-lib3mf` (backed by `nixpkgs.lib3mf`), `build123d 0.14.0`, `ocp-tessellate`, and the static TypeScript Web bundle (`buildNpmPackage` + `nixpkgs.esbuild`) are built strictly from source or official `nixpkgs`. Zero third-party `.whl` or prebuilt `.so` downloads.
 - **Exact B-Rep Geometry & Engineering Views**: All solid modeling, `BRepCheck_Analyzer` validation, AABB + exact B-Rep boolean collision checks, analytic cylinder/plane feature extraction, and hidden-line-removal (HLR) 4-view orthographic drawings are computed by OpenCASCADE C++.
 - **Zero AI SDK Coupling (Copy-Prompt Workflow)**: Works with **any** AI assistant (Claude Code, `pi`, Codex, Cursor, or web chat). Annotate directly in the 3D/2D browser UI with exact B-Rep coordinates, measurements, and 2D sketches, click **Copy Prompt**, and paste straight into your AI chat. Whenever `model.py` is updated, `offshape serve` automatically rebuilds and hot-reloads the viewport.
-- **Dual Static Frontend Entrypoints**: Served locally by `offshape serve` (`http://127.0.0.1:8765/#token=...`) or via GitHub Pages, plus zero-dependency single-file offline `viewer.html` exports.
+- **Self-Contained Local & Offline Web UI**: Served locally by `offshape serve` (`http://127.0.0.1:8765/#token=...`), plus zero-dependency single-file offline `viewer.html` exports.
 
 ---
 
@@ -97,10 +97,32 @@ offshape export model.py -o exports --formats step,stl,3mf,dxf,pdf,html
 
 ---
 
+### Unix Socket 闭环协作（`offshape fetch`，零配置免复制粘贴）
+
+`offshape serve` 在工作区自动监听本地 Unix Domain Socket（`.offshape/s.sock`，免端口/Token 配置），任意 Coding Agent 通过 `offshape fetch <command>` 直接拉取与清空浏览器批注：
+
+```bash
+# 拉取人类在浏览器标注的 Pin / Measure / Sketch / Notes，并自动保存 3D 概览与涂鸦 PNG
+offshape fetch annotations          # JSON 输出（或 --format md；--wait 阻塞等待新批注）
+
+# 更新浏览器顶部状态提示
+offshape fetch status "正在修改孔径与壁厚…"
+
+# 编辑 model.py 或其导入的本地 .py 模块后自动热重载，也可同步等待并检查结果 / 拓扑
+offshape fetch build
+offshape fetch topology --part bracket --surface CYLINDER
+
+# 清空已处理的浏览器批注（仅清除指定 ID，不误删期间新增的批注）
+offshape fetch resolve --ids 1,2 --summary "已调整孔径为 Ø8 mm"
+```
+
+---
+
 ## CLI Reference
 
 | Command | Description |
 | --- | --- |
-| `offshape serve [MODEL]` | Start lightweight local HTTP static UI + live hot-reload WebSocket (`--port`, `--watch-model`, `--watch-parent`, `--idle-timeout`) |
-| `offshape build [MODEL]` | Run `model.py` in an isolated process, validate B-Rep & pairwise collisions, publish `.offshape/scene/rev_NNNN` |
+| `offshape serve [MODEL]` | Start local HTTP static UI + live hot-reload WebSocket + local Unix socket IPC (`--port`, `--watch-model`, `--watch-parent`, `--idle-timeout`) |
+| `offshape fetch <cmd>` | Talk to the running `offshape serve` over its local Unix socket: `state`, `annotations`, `resolve`, `topology`, `build`, `status` |
+| `offshape build [MODEL]` | Run `model.py` in an isolated process, validate B-Rep & pairwise collisions, publish `.offshape/scene/rev_NNNN` (`--if-changed`) |
 | `offshape export [MODEL]` | Export `step`, `stl`, `3mf`, `dxf`, `pdf` (Typst A4/A3 drawing + BOM), and standalone offline `html` |

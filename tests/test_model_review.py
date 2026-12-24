@@ -245,3 +245,21 @@ def test_tessellated_pick_indices_match_brep_report_for_part_and_reference():
         else:
             assert picks == list(range(len(mesh["segments_per_edge"])))
         assert sum(mesh["triangles_per_face"]) * 3 == len(mesh["triangles"])
+
+
+def test_off_origin_orthographic_views_preserve_true_dimensions():
+    from offshape.drawing import DrawingViews
+
+    block = bd.Pos(750, -450, 700) * bd.Box(40, 80, 120)
+    views = DrawingViews({"wing_block": block})
+
+    expected_sizes = {
+        "top": (40.0, 80.0),
+        "front": (40.0, 120.0),
+        "right": (80.0, 120.0),
+    }
+    for name, (exp_x, exp_y) in expected_sizes.items():
+        visible, _hidden = views.projections[name]
+        bb = bd.Compound(children=list(visible)).bounding_box()
+        assert bb.size.X == pytest.approx(exp_x, abs=0.05)
+        assert bb.size.Y == pytest.approx(exp_y, abs=0.05)

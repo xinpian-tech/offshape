@@ -1,4 +1,9 @@
-import type { SceneBundle, ServerStatus } from "./types.js";
+import type {
+  AnnotationItem,
+  AnnotationStatePayload,
+  SceneBundle,
+  ServerStatus,
+} from "./types.js";
 
 export interface ConnectionParams {
   wsUrl: string;
@@ -21,14 +26,21 @@ export interface BridgeCallbacks {
     latest_rev: number;
     status: ServerStatus;
     model_path?: string;
+    annotations_state?: AnnotationStatePayload;
   }) => void;
   onScene: (bundle: SceneBundle) => void;
   onStatus: (status: ServerStatus) => void;
+  onAnnotationsSync?: (payload: {
+    state: AnnotationStatePayload;
+    origin?: string;
+    resolved_summary?: string | null;
+  }) => void;
+  onCaptureOverview?: (reqId: string) => void;
   onError: (msg: string) => void;
 }
 
 /**
- * Parse `#token=...` (local serve) or `#ws=ws://127.0.0.1:8765/ws/ui&token=...` (GitHub Pages).
+ * Parse `#token=...` for the local `offshape serve` preview server.
  */
 export function parseHashConnection(): ConnectionParams | null {
   const rawHash = window.location.hash.replace(/^#/, "");
@@ -37,20 +49,9 @@ export function parseHashConnection(): ConnectionParams | null {
   const token = params.get("token");
   if (!token) return null;
 
-  let wsUrl = params.get("ws");
-  if (!wsUrl) {
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    wsUrl = `${proto}//${window.location.host}/ws/ui`;
-  }
-
-  let httpBase = window.location.origin;
-  try {
-    const u = new URL(wsUrl);
-    const httpProto = u.protocol === "wss:" ? "https:" : "http:";
-    httpBase = `${httpProto}//${u.host}`;
-  } catch {
-    // keep default origin
-  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${proto}//${window.location.host}/ws/ui`;
+  const httpBase = window.location.origin;
 
   return { wsUrl, httpBase, token };
 }
@@ -89,6 +90,7 @@ export class BridgeClient {
               latest_rev: msg.latest_rev || 0,
               status: msg.status,
               model_path: msg.session?.model_path,
+              annotations_state: msg.annotations_state,
             });
             break;
           case "scene":
@@ -103,6 +105,21 @@ export class BridgeClient {
             break;
           case "status":
             if (msg.status) this.cb.onStatus(msg.status);
+            break;
+          case "annotations_sync":
+            if (msg.state && this.cb.onAnnotationsSync) {
+              this.cb.onAnnotationsSync({
+                state: msg.state as AnnotationStatePayload,
+                origin: typeof msg.origin === "string" ? msg.origin : undefined,
+                resolved_summary:
+                  typeof msg.resolved_summary === "string" ? msg.resolved_summary : null,
+              });
+            }
+            break;
+          case "capture_overview":
+            if (typeof msg.req_id === "string" && this.cb.onCaptureOverview) {
+              this.cb.onCaptureOverview(msg.req_id);
+            }
             break;
           case "error":
             this.cb.onError(msg.message || "Unknown server error");
@@ -148,6 +165,27 @@ export class BridgeClient {
 
   requestRev(rev: number): void {
     this.send({ type: "load_rev", rev });
+  }
+
+  syncAnnotations(payload: {
+    annotations: AnnotationItem[];
+    global_prompt: string;
+    next_id: number;
+  }): boolean {
+    return this.send({
+      type: "annotations_update",
+      annotations: payload.annotations,
+      global_prompt: payload.global_prompt,
+      next_id: payload.next_id,
+    });
+  }
+
+  sendOverviewCapture(reqId: string, overviewPngBase64: string | null): boolean {
+    return this.send({
+      type: "capture_overview_result",
+      req_id: reqId,
+      overview_png_base64: overviewPngBase64,
+    });
   }
 
   async saveSnapshots(payload: {

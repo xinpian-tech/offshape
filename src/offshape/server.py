@@ -32,8 +32,62 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from watchfiles import awatch
 
+from .ipc import start_ipc_server, stop_ipc_server
 from .offline import find_static_dir, inline_static_bundle
 from .workspace import Workspace, atomic_write_bytes, utc_now_iso
+
+IGNORED_WATCH_DIRS = frozenset({
+    ".offshape",
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    "exports",
+})
+
+
+def _is_watched_python_file(candidate: str | Path, watch_root: Path) -> bool:
+    """Return True if `candidate` is a non-ignored `.py` file inside `watch_root`."""
+    try:
+        resolved = Path(candidate).resolve()
+        rel = resolved.relative_to(watch_root)
+    except (OSError, ValueError):
+        return False
+    if resolved.suffix != ".py":
+        return False
+    for part in rel.parts[:-1]:
+        if part in IGNORED_WATCH_DIRS or part.startswith("."):
+            return False
+    return not rel.name.startswith(".")
+
+
+def _should_rebuild_for_changes(
+    ws: Workspace,
+    model_path: Path,
+    changed_paths: set[Path],
+) -> bool:
+    """Decide whether a batch of changed `.py` files can affect `model_path`."""
+    target = model_path.resolve()
+    if target in changed_paths:
+        return True
+    status = ws.read_status() or {}
+    if status.get("state") == "error":
+        return True
+    latest = ws.read_latest_scene()
+    if not isinstance(latest, dict):
+        return True
+    raw_sources = latest.get("source_files")
+    if not isinstance(raw_sources, list) or not raw_sources:
+        return True
+    tracked = {Path(p).resolve() for p in raw_sources if isinstance(p, str)}
+    return bool(changed_paths & tracked)
+
 
 DEFAULT_ALLOWED_ORIGIN_PATTERNS = (
     "http://127.0.0.1",
@@ -42,12 +96,11 @@ DEFAULT_ALLOWED_ORIGIN_PATTERNS = (
     "http://localhost:*",
     "http://[::1]",
     "http://[::1]:*",
-    "https://*.github.io",
 )
 
 
 def is_origin_allowed(origin: str | None, extra_patterns: list[str] | tuple[str, ...] = ()) -> bool:
-    """Validate browser Origin header against localhost, *.github.io, and user allowlist."""
+    """Validate browser Origin header against localhost and user allowlist."""
     if not origin:
         return True
     origin_clean = origin.strip().rstrip("/")
@@ -203,8 +256,8 @@ def _save_snapshots(ws: Workspace, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-class _LNACORSMiddleware(BaseHTTPMiddleware):
-    """Add Chromium Local Network Access (LNA) & origin-checked CORS headers."""
+class _OriginCORSMiddleware(BaseHTTPMiddleware):
+    """Enforce localhost/allowlisted Origin checks and no-store cache headers."""
 
     def __init__(self, app: Any, allow_origins: list[str]) -> None:
         super().__init__(app)
@@ -218,7 +271,6 @@ class _LNACORSMiddleware(BaseHTTPMiddleware):
             return PlainTextResponse("Forbidden origin", status_code=403)
         resp = Response(status_code=204) if request.method == "OPTIONS" else await call_next(request)
 
-        resp.headers["Access-Control-Allow-Private-Network"] = "true"
         # Prevent browsers from applying multi-year heuristic caching on Nix store files (mtime=1970)
         resp.headers["Cache-Control"] = "no-store, max-age=0"
         if origin and origin_ok:
@@ -244,6 +296,7 @@ class BridgeState:
         watch_parent: int | None,
         idle_timeout_minutes: float | None,
         initial_build_on_start: bool = False,
+        socket_path: Path | None = None,
     ) -> None:
         self.workspace = workspace
         self.token = token
@@ -256,12 +309,30 @@ class BridgeState:
             float(idle_timeout_minutes) * 60.0 if idle_timeout_minutes is not None else None
         )
         self.initial_build_pending = bool(initial_build_on_start)
+        self.socket_path = socket_path or workspace.default_socket_path
         self.clients: set[WebSocket] = set()
+        self.client_order: list[WebSocket] = []
+        self._pending_captures: dict[str, asyncio.Future[str | None]] = {}
+        self._annotations_event: asyncio.Event | None = None
         self.last_activity = time.monotonic()
         self.build_lock = asyncio.Lock()
+        self._active_build_proc: asyncio.subprocess.Process | None = None
+        self._build_generation = 0
+        self._pending_rebuild: asyncio.Event | None = None
         self.uvicorn_server: uvicorn.Server | None = None
         self._last_scene_sig: str | None = None
         self._last_status_sig: str | None = None
+
+    def get_annotations_event(self) -> asyncio.Event:
+        if self._annotations_event is None:
+            self._annotations_event = asyncio.Event()
+        return self._annotations_event
+
+    def notify_annotations_changed(self) -> None:
+        old = self._annotations_event
+        self._annotations_event = asyncio.Event()
+        if old is not None:
+            old.set()
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
@@ -271,15 +342,122 @@ class BridgeState:
             return False
         return hmac.compare_digest(provided, self.token)
 
-    async def broadcast(self, message: dict[str, Any]) -> None:
+    def mark_client_active(self, ws: WebSocket) -> None:
+        self.clients.add(ws)
+        if ws in self.client_order:
+            self.client_order.remove(ws)
+        self.client_order.append(ws)
+
+    def remove_client(self, ws: WebSocket) -> None:
+        self.clients.discard(ws)
+        if ws in self.client_order:
+            self.client_order.remove(ws)
+
+    async def broadcast(self, message: dict[str, Any], *, exclude: WebSocket | None = None) -> None:
         if not self.clients:
             return
         raw = json.dumps(message, ensure_ascii=False)
         for ws in list(self.clients):
+            if ws is exclude:
+                continue
             try:
                 await ws.send_text(raw)
             except Exception:
-                self.clients.discard(ws)
+                self.remove_client(ws)
+
+    async def update_annotations_from_browser(
+        self,
+        *,
+        annotations: list[dict[str, Any]],
+        global_prompt: str,
+        next_id: int | None,
+        source_ws: WebSocket,
+    ) -> dict[str, Any]:
+        """Persist browser annotation updates and mirror them to other connected tabs."""
+        new_state = await asyncio.to_thread(
+            self.workspace.write_annotations,
+            annotations,
+            global_prompt,
+            next_id=next_id,
+        )
+        self.notify_annotations_changed()
+        await self.broadcast(
+            {
+                "type": "annotations_sync",
+                "state": new_state,
+                "origin": "browser",
+                "resolved_summary": None,
+            },
+            exclude=source_ws,
+        )
+        return new_state
+
+    async def resolve_annotations_from_agent(
+        self,
+        *,
+        ids: list[int] | None,
+        clear_all: bool,
+        clear_prompt: bool,
+        expected_version: int | None,
+        summary: str,
+    ) -> dict[str, Any]:
+        """Resolve annotations requested by MCP and push the cleared state to all browsers."""
+        res = await asyncio.to_thread(
+            self.workspace.resolve_annotations,
+            ids=ids,
+            clear_all=clear_all,
+            clear_prompt=clear_prompt,
+            expected_version=expected_version,
+            summary=summary,
+        )
+        self.notify_annotations_changed()
+        await self.broadcast({
+            "type": "annotations_sync",
+            "state": res["state"],
+            "origin": "agent",
+            "resolved_summary": summary or None,
+        })
+        return res
+
+    async def request_browser_overview(self, *, timeout: float = 2.5) -> str | None:
+        """Ask the most recently active browser tab for a live annotated 3D overview PNG."""
+        target: WebSocket | None = None
+        for ws in reversed(self.client_order):
+            if ws in self.clients:
+                target = ws
+                break
+        if target is None:
+            return None
+
+        req_id = secrets.token_urlsafe(12)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str | None] = loop.create_future()
+        self._pending_captures[req_id] = fut
+        try:
+            await target.send_json({"type": "capture_overview", "req_id": req_id})
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except Exception:
+            return None
+        finally:
+            self._pending_captures.pop(req_id, None)
+
+    def complete_browser_overview(self, req_id: str, overview_png_base64: str | None) -> None:
+        fut = self._pending_captures.get(req_id)
+        if fut is not None and not fut.done():
+            val = overview_png_base64 if isinstance(overview_png_base64, str) and overview_png_base64.strip() else None
+            fut.set_result(val)
+
+    def request_watcher_rebuild(self) -> None:
+        """Mark sources dirty, cancel any stale in-flight build subprocess, and wake the worker."""
+        self._build_generation += 1
+        proc = self._active_build_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        if self._pending_rebuild is not None:
+            self._pending_rebuild.set()
 
     async def sync_workspace_broadcast(self) -> None:
         """Check `latest.json` and `status.json` signatures and broadcast changes immediately."""
@@ -307,12 +485,30 @@ class BridgeState:
             except Exception:
                 pass
 
-    async def run_build_subprocess(self, *, preserve_start_time: bool = False) -> int:
-        """Invoke `offshape build` in a fresh subprocess so OCCT never resides in the server."""
+    async def run_build_subprocess(
+        self,
+        *,
+        preserve_start_time: bool = False,
+        force: bool = True,
+    ) -> tuple[int, bool]:
+        """Invoke `offshape build` in a fresh subprocess so OCCT never resides in the server.
+
+        Returns `(return_code, skipped_unchanged)`.
+        """
         if self.model_path is None or not self.model_path.is_file():
-            return 0
+            return 0, True
         async with self.build_lock:
             self.touch()
+            if not force:
+                up_to_date, _existing_rev, existing_report = await asyncio.to_thread(
+                    self.workspace.is_latest_build_up_to_date,
+                    self.model_path,
+                )
+                if up_to_date and existing_report is not None:
+                    await self.sync_workspace_broadcast()
+                    return (0 if existing_report.get("valid") else 1), True
+
+            gen = self._build_generation
             now_ms = int(time.time() * 1000)
             prev = self.workspace.read_status() or {}
             started_ms = (
@@ -345,6 +541,7 @@ class BridgeState:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            self._active_build_proc = proc
 
             # Poll status.json every 80ms during subprocess execution so rapid build stages
             # stream live to connected WebSocket clients without filesystem watcher lag.
@@ -360,8 +557,15 @@ class BridgeState:
                 if proc.returncode is None:
                     proc.terminate()
                 raise
+            finally:
+                if self._active_build_proc is proc:
+                    self._active_build_proc = None
 
             rc = proc.returncode or 0
+            # If superseded by a newer file edit mid-build, skip error reporting so the next build runs cleanly.
+            if self._build_generation != gen and rc != 0:
+                return rc, False
+
             if rc != 0 and err:
                 status = self.workspace.read_status() or {}
                 if status.get("state") != "error":
@@ -374,7 +578,7 @@ class BridgeState:
                         model_name=self.model_path.name,
                     )
             await self.sync_workspace_broadcast()
-            return rc
+            return rc, False
 
 
 def _build_offline_html_from_rev(state: BridgeState, rev: int | None) -> str:
@@ -482,7 +686,7 @@ def create_app(state: BridgeState) -> Starlette:
                 await websocket.close(code=4401, reason="Invalid token")
                 return
 
-        state.clients.add(websocket)
+        state.mark_client_active(websocket)
         state.touch()
         try:
             session = state.workspace.read_session() or {}
@@ -499,6 +703,7 @@ def create_app(state: BridgeState) -> Starlette:
                 "message": "Ready",
                 "updated_at": utc_now_iso(),
             }
+            annotations_state = state.workspace.read_annotations()
             # Send lightweight hello + current compile status immediately before reading
             # potentially huge scene.json from disk so the UI renders progress right away.
             await websocket.send_json({
@@ -507,6 +712,7 @@ def create_app(state: BridgeState) -> Starlette:
                 "revs": revs,
                 "latest_rev": latest_rev,
                 "status": status,
+                "annotations_state": annotations_state,
             })
             await asyncio.sleep(0)
 
@@ -515,6 +721,7 @@ def create_app(state: BridgeState) -> Starlette:
 
             while True:
                 raw_text = await websocket.receive_text()
+                state.mark_client_active(websocket)
                 state.touch()
                 try:
                     msg = json.loads(raw_text)
@@ -530,12 +737,29 @@ def create_app(state: BridgeState) -> Starlette:
                     rev_int = int(req_rev) if isinstance(req_rev, int) else None
                     bundle = await asyncio.to_thread(_load_scene_bundle, state.workspace, rev=rev_int)
                     await websocket.send_json(bundle)
+                elif mtype == "annotations_update":
+                    raw_anns = msg.get("annotations")
+                    if not isinstance(raw_anns, list):
+                        await websocket.send_json({"type": "error", "message": "Invalid annotations payload"})
+                        continue
+                    prompt_val = str(msg.get("global_prompt") or "")
+                    next_id_val = msg.get("next_id") if isinstance(msg.get("next_id"), int) else None
+                    await state.update_annotations_from_browser(
+                        annotations=raw_anns,
+                        global_prompt=prompt_val,
+                        next_id=next_id_val,
+                        source_ws=websocket,
+                    )
+                elif mtype == "capture_overview_result":
+                    req_id = str(msg.get("req_id") or "")
+                    if req_id:
+                        state.complete_browser_overview(req_id, msg.get("overview_png_base64"))
                 else:
                     await websocket.send_json({"type": "error", "message": f"Unknown message type: {mtype}"})
         except WebSocketDisconnect:
             pass
         finally:
-            state.clients.discard(websocket)
+            state.remove_client(websocket)
 
     async def _watch_offshape_dir() -> None:
         state.workspace.ensure_dirs()
@@ -548,20 +772,53 @@ def create_app(state: BridgeState) -> Starlette:
         ):
             await state.sync_workspace_broadcast()
 
+    async def _build_worker() -> None:
+        assert state._pending_rebuild is not None
+        while not stop_event.is_set():
+            wait_rebuild = asyncio.create_task(state._pending_rebuild.wait())
+            wait_stop = asyncio.create_task(stop_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {wait_rebuild, wait_stop},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if stop_event.is_set():
+                    return
+                state._pending_rebuild.clear()
+                if state.model_path is not None and state.model_path.is_file():
+                    await state.run_build_subprocess(force=False)
+            except asyncio.CancelledError:
+                wait_rebuild.cancel()
+                wait_stop.cancel()
+                raise
+
     async def _watch_model_file(model_path: Path) -> None:
-        watch_dir = model_path.parent
+        watch_dir = model_path.parent.resolve()
         watch_dir.mkdir(parents=True, exist_ok=True)
         target = model_path.resolve()
         async for changes in awatch(
             watch_dir,
-            watch_filter=lambda _chg, p: Path(p).resolve() == target,
+            watch_filter=lambda _chg, p: _is_watched_python_file(p, watch_dir),
             debounce=200,
             step=50,
             rust_timeout=250,
             stop_event=stop_event,
         ):
-            if changes and target.is_file():
-                await state.run_build_subprocess()
+            if not changes or not target.is_file():
+                continue
+            changed_paths = {Path(p).resolve() for _chg, p in changes}
+            if not _should_rebuild_for_changes(state.workspace, target, changed_paths):
+                continue
+            if not state.build_lock.locked():
+                up_to_date, _, _ = await asyncio.to_thread(
+                    state.workspace.is_latest_build_up_to_date,
+                    target,
+                )
+                if up_to_date:
+                    continue
+            state.request_watcher_rebuild()
 
     async def _watch_parent_watchdog(pid: int) -> None:
         while not stop_event.is_set():
@@ -585,7 +842,7 @@ def create_app(state: BridgeState) -> Starlette:
 
     async def _run_initial_build() -> None:
         try:
-            rc = await state.run_build_subprocess(preserve_start_time=True)
+            rc, _skipped = await state.run_build_subprocess(preserve_start_time=True, force=True)
             latest = state.workspace.read_latest_scene() or {}
             rev = latest.get("rev", 0)
             if rc == 0 and rev:
@@ -597,14 +854,20 @@ def create_app(state: BridgeState) -> Starlette:
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        state._pending_rebuild = asyncio.Event()
+        state._annotations_event = asyncio.Event()
+        ipc_server: asyncio.AbstractServer | None = None
+        ipc_sock_path: Path | None = None
         if state.workspace.latest_scene_file.is_file():
             state._last_scene_sig = state.workspace.latest_scene_file.read_text(encoding="utf-8")
         if state.workspace.status_file.is_file():
             state._last_status_sig = state.workspace.status_file.read_text(encoding="utf-8")
+        ipc_server, ipc_sock_path = await start_ipc_server(state)
         bg_tasks.append(asyncio.create_task(_watch_offshape_dir()))
         if state.initial_build_pending:
             bg_tasks.append(asyncio.create_task(_run_initial_build()))
         if state.watch_model and state.model_path is not None:
+            bg_tasks.append(asyncio.create_task(_build_worker()))
             bg_tasks.append(asyncio.create_task(_watch_model_file(state.model_path)))
         if state.watch_parent is not None:
             bg_tasks.append(asyncio.create_task(_watch_parent_watchdog(state.watch_parent)))
@@ -618,6 +881,7 @@ def create_app(state: BridgeState) -> Starlette:
                 task.cancel()
             if bg_tasks:
                 await asyncio.gather(*bg_tasks, return_exceptions=True)
+            await stop_ipc_server(ipc_server, ipc_sock_path)
 
     routes: list[Any] = [
         Route("/api/health", health_endpoint, methods=["GET"]),
@@ -639,7 +903,7 @@ def create_app(state: BridgeState) -> Starlette:
         routes.append(Route("/", fallback_index, methods=["GET"]))
 
     app = Starlette(routes=routes, lifespan=lifespan)
-    app.add_middleware(_LNACORSMiddleware, allow_origins=state.allow_origins)
+    app.add_middleware(_OriginCORSMiddleware, allow_origins=state.allow_origins)
     return app
 
 
@@ -653,7 +917,6 @@ def run_serve(
     watch_parent: int | None = None,
     idle_timeout_minutes: float | None = None,
     allow_origins: list[str] | None = None,
-    github_pages_url: str = "https://offshape.github.io/offshape/",
     workspace_dir: Path | None = None,
 ) -> None:
     """Acquire `.offshape/server.lock`, initialize session, run initial build if present, and serve."""
@@ -672,10 +935,8 @@ def run_serve(
         bound_port = _find_available_port(host, port, strict=strict_port)
         token = secrets.token_urlsafe(32)
 
-        ws_url = f"ws://{host}:{bound_port}/ws/ui"
         local_url = f"http://{host}:{bound_port}/#token={token}"
-        pages_base = github_pages_url.rstrip("/") + "/"
-        pages_url = f"{pages_base}#ws={ws_url}&token={token}"
+        sock_path = ws.default_socket_path
 
         ws.write_session(
             {
@@ -686,7 +947,7 @@ def run_serve(
                 "model_path": str(resolved_model) if resolved_model else "",
                 "started_at": utc_now_iso(),
                 "local_url": local_url,
-                "github_pages_url": pages_url,
+                "socket_path": str(sock_path),
             }
         )
 
@@ -720,11 +981,12 @@ def run_serve(
             watch_parent=watch_parent,
             idle_timeout_minutes=idle_timeout_minutes,
             initial_build_on_start=needs_initial_build,
+            socket_path=sock_path,
         )
 
         print(f"Offshape server listening on http://{host}:{bound_port}", flush=True)
         print(f"  Local UI:        {local_url}", flush=True)
-        print(f"  GitHub Pages UI: {pages_url}", flush=True)
+        print(f"  IPC socket:      {sock_path}  (use `offshape fetch <command>`)", flush=True)
         if needs_initial_build and resolved_model is not None:
             print(f"  Initial build:   Compiling {resolved_model.name} in background…", flush=True)
 

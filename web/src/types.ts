@@ -137,6 +137,14 @@ export interface SketchAnnotation {
 
 export type AnnotationItem = PinAnnotation | DimensionAnnotation | SketchAnnotation;
 
+export interface AnnotationStatePayload {
+  version: number;
+  next_id: number;
+  global_prompt: string;
+  annotations: AnnotationItem[];
+  updated_at?: string | null;
+}
+
 export interface OfflineBootstrapData {
   mode: "offline";
   model_name: string;

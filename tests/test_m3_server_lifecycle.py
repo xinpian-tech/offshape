@@ -111,23 +111,25 @@ def test_m3_serve_security_snapshots_and_hot_reload(tmp_path: Path) -> None:
         actual_port = sess["port"]
         assert actual_port == port
 
-        # Check LNA CORS headers on HTTP
+        local_origin = f"http://127.0.0.1:{port}"
+        # Check localhost CORS preflight headers on HTTP
         resp = httpx.options(
             f"http://127.0.0.1:{port}/api/health",
-            headers={"Origin": "https://example.github.io"},
+            headers={"Origin": local_origin},
             timeout=2.0,
         )
         assert resp.status_code == 204
-        assert resp.headers.get("access-control-allow-private-network") == "true"
-        assert resp.headers.get("access-control-allow-origin") == "https://example.github.io"
+        assert resp.headers.get("access-control-allow-origin") == local_origin
+        assert "github_pages_url" not in sess
 
-        # Disallowed origin on HTTP must be 403
-        bad_http = httpx.get(
-            f"http://127.0.0.1:{port}/api/health",
-            headers={"Origin": "https://evil.example.com"},
-            timeout=2.0,
-        )
-        assert bad_http.status_code == 403
+        # Disallowed external origins (including github.io) must be 403
+        for forbidden_origin in ("https://evil.example.com", "https://offshape.github.io"):
+            bad_http = httpx.get(
+                f"http://127.0.0.1:{port}/api/health",
+                headers={"Origin": forbidden_origin},
+                timeout=2.0,
+            )
+            assert bad_http.status_code == 403
 
         # Single-instance server.lock must prevent a second serve in the same workspace
         dup_proc = subprocess.run(
@@ -160,7 +162,7 @@ def test_m3_serve_security_snapshots_and_hot_reload(tmp_path: Path) -> None:
 
         snap_resp = httpx.post(
             f"http://127.0.0.1:{port}/api/snapshots?token={token}",
-            headers={"Origin": "https://offshape.github.io"},
+            headers={"Origin": local_origin},
             json={
                 "overview_png_base64": _make_sample_png_data_uri((30, 120, 220)),
                 "sketches": [
@@ -194,7 +196,7 @@ def test_m3_serve_security_snapshots_and_hot_reload(tmp_path: Path) -> None:
             # 2. Valid connection receives hello + scene + views.svg
             async with websockets.connect(
                 f"ws://127.0.0.1:{port}/ws/ui?token={token}",
-                origin="https://offshape.github.io",
+                origin=local_origin,
             ) as sock:
                 hello = json.loads(await asyncio.wait_for(sock.recv(), timeout=5.0))
                 assert hello["type"] == "hello"

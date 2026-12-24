@@ -18,6 +18,7 @@ class LoadedModel:
     model_path: Path
     parts: dict[str, bd.Shape]
     keepouts: dict[str, bd.Shape]
+    source_files: tuple[Path, ...] = ()
 
 
 def _unwrap_builder_or_shape(obj: Any) -> bd.Shape:
@@ -104,9 +105,47 @@ def load_model(model_path: str | Path) -> LoadedModel:
         sys.path.insert(0, parent_dir)
         added_sys_path = True
 
+    raw_parts: Any = None
+    raw_keepouts: Any = None
+    watched_root = path.parent.resolve()
+    discovered_sources: set[Path] = {path}
+
     try:
         sys.modules[module_name] = module
         spec.loader.exec_module(module)
+
+        raw_keepouts = getattr(module, "__offshape_keepouts__", None)
+        build_fn = getattr(module, "build", None)
+        if callable(build_fn):
+            built = build_fn()
+            if (
+                isinstance(built, dict)
+                and set(built.keys()) <= {"parts", "keepouts"}
+                and isinstance(built.get("parts"), dict)
+            ):
+                raw_parts = built["parts"]
+                if "keepouts" in built and raw_keepouts is None:
+                    raw_keepouts = built["keepouts"]
+            else:
+                raw_parts = built
+        elif hasattr(module, "__offshape_parts__"):
+            raw_parts = getattr(module, "__offshape_parts__")
+        else:
+            raise ValueError(
+                f"{path} must define a `build()` function or `__offshape_parts__` dictionary."
+            )
+
+        for mod in list(sys.modules.values()):
+            mod_file = getattr(mod, "__file__", None)
+            if not isinstance(mod_file, str) or not mod_file.endswith(".py"):
+                continue
+            try:
+                resolved_mod = Path(mod_file).resolve()
+                resolved_mod.relative_to(watched_root)
+            except (OSError, ValueError):
+                continue
+            if resolved_mod.is_file():
+                discovered_sources.add(resolved_mod)
     finally:
         sys.modules.pop(module_name, None)
         if added_sys_path:
@@ -114,29 +153,6 @@ def load_model(model_path: str | Path) -> LoadedModel:
                 sys.path.remove(parent_dir)
             except ValueError:
                 pass
-
-    raw_parts: Any = None
-    raw_keepouts: Any = getattr(module, "__offshape_keepouts__", None)
-
-    build_fn = getattr(module, "build", None)
-    if callable(build_fn):
-        built = build_fn()
-        if (
-            isinstance(built, dict)
-            and set(built.keys()) <= {"parts", "keepouts"}
-            and isinstance(built.get("parts"), dict)
-        ):
-            raw_parts = built["parts"]
-            if "keepouts" in built and raw_keepouts is None:
-                raw_keepouts = built["keepouts"]
-        else:
-            raw_parts = built
-    elif hasattr(module, "__offshape_parts__"):
-        raw_parts = getattr(module, "__offshape_parts__")
-    else:
-        raise ValueError(
-            f"{path} must define a `build()` function or `__offshape_parts__` dictionary."
-        )
 
     parts = _extract_named_shapes(raw_parts, default_prefix=path.stem)
     keepouts = _extract_named_shapes(raw_keepouts, default_prefix="keepout") if raw_keepouts else {}
@@ -148,4 +164,9 @@ def load_model(model_path: str | Path) -> LoadedModel:
     if not parts:
         raise ValueError(f"{path} produced no parts.")
 
-    return LoadedModel(model_path=path, parts=parts, keepouts=keepouts)
+    return LoadedModel(
+        model_path=path,
+        parts=parts,
+        keepouts=keepouts,
+        source_files=tuple(sorted(discovered_sources, key=lambda p: str(p))),
+    )

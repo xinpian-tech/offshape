@@ -5,6 +5,7 @@ import { computeAnalyticDistance, formatTopologySummary } from "./geometryMath.j
 import { SketchOverlay } from "./sketchLayer.js";
 import type {
   AnnotationItem,
+  AnnotationStatePayload,
   DimensionAnnotation,
   PinAnnotation,
   SceneBundle,
@@ -172,6 +173,8 @@ class OffshapeApp {
   private nextAnnId = 1;
   private pendingDimFirstPick: PickEvent | null = null;
   private copyFeedbackTimer: number | null = null;
+  private annotationSyncTimer: number | null = null;
+  private suppressAnnotationSync = false;
 
   private undoStack: AnnotationSnapshot[] = [];
   private redoStack: AnnotationSnapshot[] = [];
@@ -388,6 +391,95 @@ class OffshapeApp {
     this.redoStack = [];
   }
 
+  private syncAnnotationsNow(): void {
+    if (this.suppressAnnotationSync || this.isOffline || !this.client || this.connState !== "connected") {
+      return;
+    }
+    if (this.annotationSyncTimer !== null) {
+      window.clearTimeout(this.annotationSyncTimer);
+      this.annotationSyncTimer = null;
+    }
+    this.client.syncAnnotations({
+      annotations: this.annotations,
+      global_prompt: this.globalPromptEl.value,
+      next_id: this.nextAnnId,
+    });
+  }
+
+  private scheduleAnnotationSync(immediate = false): void {
+    if (this.suppressAnnotationSync || this.isOffline || !this.client || this.connState !== "connected") {
+      return;
+    }
+    if (this.annotationSyncTimer !== null) {
+      window.clearTimeout(this.annotationSyncTimer);
+      this.annotationSyncTimer = null;
+    }
+    if (immediate) {
+      this.syncAnnotationsNow();
+      return;
+    }
+    this.annotationSyncTimer = window.setTimeout(() => {
+      this.annotationSyncTimer = null;
+      this.syncAnnotationsNow();
+    }, 180);
+  }
+
+  private applyServerAnnotationState(
+    state: AnnotationStatePayload,
+    origin?: string,
+    resolvedSummary?: string | null
+  ): void {
+    if (this.annotationSyncTimer !== null) {
+      window.clearTimeout(this.annotationSyncTimer);
+      this.annotationSyncTimer = null;
+    }
+    this.suppressAnnotationSync = true;
+    try {
+      const nextItems = Array.isArray(state.annotations) ? cloneAnnotations(state.annotations) : [];
+      this.annotations = nextItems;
+      const maxId = nextItems.reduce((acc, a) => Math.max(acc, a.id), 0);
+      this.nextAnnId = Math.max(state.next_id || 1, maxId + 1);
+      if (this.selectedAnnId !== null && !this.annotations.some((a) => a.id === this.selectedAnnId)) {
+        this.selectedAnnId =
+          this.annotations.length > 0 ? this.annotations[this.annotations.length - 1].id : null;
+      }
+      this.pendingDimFirstPick = null;
+      const nextPrompt = typeof state.global_prompt === "string" ? state.global_prompt : "";
+      if (this.globalPromptEl.value !== nextPrompt) {
+        this.globalPromptEl.value = nextPrompt;
+      }
+      if (origin === "agent") {
+        this.undoStack = [];
+        this.redoStack = [];
+      }
+      this.renderQueue();
+      this.viewer3d.setAnnotations(this.annotations);
+      this.updateModeHint();
+      if (origin === "agent") {
+        this.reviewStatusEl.textContent = resolvedSummary
+          ? `Agent: ${resolvedSummary}`
+          : this.annotations.length === 0
+            ? "Annotations cleared by agent"
+            : "Annotations updated by agent";
+      }
+    } finally {
+      this.suppressAnnotationSync = false;
+    }
+  }
+
+  private async handleCaptureOverviewRequest(reqId: string): Promise<void> {
+    if (!this.client || this.isOffline) return;
+    let png: string | null = null;
+    if (this.currentBundle.scene !== null) {
+      try {
+        png = await this.viewer3d.captureOverviewPng();
+      } catch {
+        png = null;
+      }
+    }
+    this.client.sendOverviewCapture(reqId, png);
+  }
+
   private undoAnnotations(): void {
     const prev = this.undoStack.pop();
     if (!prev) return;
@@ -401,6 +493,7 @@ class OffshapeApp {
     this.renderQueue();
     this.viewer3d.setAnnotations(this.annotations);
     this.updateModeHint();
+    this.scheduleAnnotationSync(true);
   }
 
   private redoAnnotations(): void {
@@ -414,6 +507,7 @@ class OffshapeApp {
     this.selectedAnnId = next.selectedId;
     this.renderQueue();
     this.viewer3d.setAnnotations(this.annotations);
+    this.scheduleAnnotationSync(true);
   }
 
   private removeAnnotationById(id: number): void {
@@ -426,6 +520,7 @@ class OffshapeApp {
     }
     this.renderQueue();
     this.viewer3d.setAnnotations(this.annotations);
+    this.scheduleAnnotationSync(true);
   }
 
   private clearAllAnnotations(): void {
@@ -437,6 +532,7 @@ class OffshapeApp {
     this.renderQueue();
     this.viewer3d.setAnnotations(this.annotations);
     this.updateModeHint();
+    this.scheduleAnnotationSync(true);
   }
 
   private hasLoadedModel(): boolean {
@@ -717,7 +813,10 @@ class OffshapeApp {
       this.clearAllAnnotations();
     });
 
-    this.globalPromptEl.addEventListener("input", () => this.updateCopyButton());
+    this.globalPromptEl.addEventListener("input", () => {
+      this.updateCopyButton();
+      this.scheduleAnnotationSync(false);
+    });
     this.copyBtn.addEventListener("click", () => void this.copyReviewPrompt());
     this.exportHtmlBtn.addEventListener("click", () => this.exportSingleFileHtml());
 
@@ -814,7 +913,7 @@ class OffshapeApp {
       return;
     }
 
-    // 2. Live preview bridge via URL #hash (local or GitHub Pages)
+    // 2. Live preview bridge via URL #token=... (local offshape serve)
     const conn = parseHashConnection();
     if (!conn) {
       this.isOffline = true;
@@ -840,6 +939,15 @@ class OffshapeApp {
             this.modelLabel.textContent = displayDocumentName(info.model_path);
           }
         }
+        const srvAnn = info.annotations_state;
+        const hasServerAnnotations = Boolean(
+          srvAnn && (srvAnn.annotations.length > 0 || srvAnn.global_prompt.trim().length > 0)
+        );
+        if (hasServerAnnotations && srvAnn && this.annotations.length === 0 && !this.globalPromptEl.value.trim()) {
+          this.applyServerAnnotationState(srvAnn, "hello", null);
+        } else if (this.annotations.length > 0 || this.globalPromptEl.value.trim().length > 0) {
+          this.scheduleAnnotationSync(true);
+        }
         if (info.status) this.applyServerStatus(info.status);
         else this.updateTopStatus();
       },
@@ -850,6 +958,12 @@ class OffshapeApp {
       },
       onStatus: (st) => {
         this.applyServerStatus(st);
+      },
+      onAnnotationsSync: ({ state, origin, resolved_summary }) => {
+        this.applyServerAnnotationState(state, origin, resolved_summary);
+      },
+      onCaptureOverview: (reqId) => {
+        void this.handleCaptureOverviewRequest(reqId);
       },
       onError: (msg) => {
         this.applyServerStatus({ state: "error", message: msg });
@@ -1309,6 +1423,7 @@ class OffshapeApp {
       this.selectedAnnId = item.id;
       this.renderQueue();
       this.viewer3d.setAnnotations(this.annotations);
+      this.scheduleAnnotationSync(true);
       this.focusLastCommentInput();
     } else if (this.mode === "dimension") {
       if (!this.pendingDimFirstPick) {
@@ -1338,6 +1453,7 @@ class OffshapeApp {
         this.renderQueue();
         this.viewer3d.setAnnotations(this.annotations);
         this.updateModeHint();
+        this.scheduleAnnotationSync(true);
         this.focusLastCommentInput();
       }
     }
@@ -1371,6 +1487,7 @@ class OffshapeApp {
     this.annotations.push(item);
     this.selectedAnnId = item.id;
     this.renderQueue();
+    this.scheduleAnnotationSync(true);
   }
 
   private focusLastCommentInput(): void {
@@ -1494,6 +1611,7 @@ class OffshapeApp {
             item.drag_delta_mm = cur;
             this.updateListActionButtons();
             this.viewer3d.setAnnotations(this.annotations);
+            this.scheduleAnnotationSync(true);
           });
         });
         body.appendChild(deltaRow);
@@ -1523,6 +1641,7 @@ class OffshapeApp {
       });
       ta.addEventListener("input", () => {
         item.comment = ta.value;
+        this.scheduleAnnotationSync(false);
       });
       body.appendChild(ta);
 
